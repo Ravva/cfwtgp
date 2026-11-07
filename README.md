@@ -21,12 +21,21 @@ obfuscation layer and relays the payload to Telegram's official KWS endpoints.
 
 ## Upstream projects
 
-This repository is a redistribution of two upstream projects. Both are GPL-3.0.
+The Worker script in this repository is a redistribution of **two** upstream
+projects. Their code is incorporated into `telegram_webproxy.js`, and both are
+GPL-3.0:
 
-| Project | Role | Link |
+| Redistributed source | Role | Link |
 | --- | --- | --- |
 | [ToiCF/CF-Workers-TGProxy](https://github.com/ToiCF/CF-Workers-TGProxy) | original implementation — bridge page, session/bootstrap tokens, multi-lane WebSocket relay, MTProxy obfuscation re-signing, KWS dialing | [repo](https://github.com/ToiCF/CF-Workers-TGProxy) · [commit `9089a049`](https://github.com/ToiCF/CF-Workers-TGProxy/tree/9089a0496219ccbcfcaea261a98dd2a644b3757f) · [README](https://github.com/ToiCF/CF-Workers-TGProxy/blob/main/README.md) |
 | [ricardo-le/cf-workers-tgproxy-personal](https://github.com/ricardo-le/cf-workers-tgproxy-personal) | v1.0.1 fixes — Durable Object session coordination, token renewal, bounded queues, WebKit `Origin: null` support | [repo](https://github.com/ricardo-le/cf-workers-tgproxy-personal) · [CHANGELOG](https://github.com/ricardo-le/cf-workers-tgproxy-personal/blob/main/CHANGELOG.md) · [audit of upstream](https://github.com/ricardo-le/cf-workers-tgproxy-personal/blob/main/docs/upstream-audit.md) |
+
+The following two projects are **not** redistributed here — no code of theirs is
+included. They are referenced as the protocol specification and as a
+reference implementation:
+
+| Reference | Role | Link |
+| --- | --- | --- |
 | [telegramdesktop/tproxy-server](https://github.com/telegramdesktop/tproxy-server) | official WEB proxy protocol specification (`PROTOCOL.md`) | [repo](https://github.com/telegramdesktop/tproxy-server) · [PROTOCOL.md](https://github.com/telegramdesktop/tproxy-server/blob/master/PROTOCOL.md) |
 | [RTHeLL/tg-web-proxy](https://github.com/RTHeLL/tg-web-proxy) | reference implementation of the same protocol (Go) and client-side documentation | [repo](https://github.com/RTHeLL/tg-web-proxy) |
 
@@ -291,8 +300,9 @@ secret values were never displayed.
 
 ## License
 
-GPL-3.0 — see [LICENSE](LICENSE). Derived from the projects linked above, which
-are themselves GPL-3.0.
+GPL-3.0 — see [LICENSE](LICENSE). Derived from the two redistributed sources
+listed above (ToiCF/CF-Workers-TGProxy and ricardo-le/cf-workers-tgproxy-personal),
+which are themselves GPL-3.0.
 
 ---
 
@@ -310,12 +320,19 @@ KWS-эндпоинты Telegram. Отдельный VPS и MTProxy-бэкенд 
 
 ## Исходные репозитории
 
-Этот репозиторий распространяет два upstream-проекта. Оба под лицензией GPL-3.0.
+Скрипт воркера в этом репозитории — это распространение **двух** upstream-проектов.
+Их код включён в `telegram_webproxy.js`, оба под лицензией GPL-3.0:
 
-| Проект | Роль | Ссылка |
+| Распространяемый исходник | Роль | Ссылка |
 | --- | --- | --- |
 | [ToiCF/CF-Workers-TGProxy](https://github.com/ToiCF/CF-Workers-TGProxy) | исходная реализация — страница-мост, bootstrap/session-токены, мульти-lane WebSocket-релей, пересборка обфускации MTProxy, дозвон до KWS | [репозиторий](https://github.com/ToiCF/CF-Workers-TGProxy) · [коммит `9089a049`](https://github.com/ToiCF/CF-Workers-TGProxy/tree/9089a0496219ccbcfcaea261a98dd2a644b3757f) · [README](https://github.com/ToiCF/CF-Workers-TGProxy/blob/main/README.md) |
 | [ricardo-le/cf-workers-tgproxy-personal](https://github.com/ricardo-le/cf-workers-tgproxy-personal) | правки v1.0.1 — координация сессий в Durable Object, продление токена, ограниченные очереди, поддержка WebKit `Origin: null` | [репозиторий](https://github.com/ricardo-le/cf-workers-tgproxy-personal) · [CHANGELOG](https://github.com/ricardo-le/cf-workers-tgproxy-personal/blob/main/CHANGELOG.md) · [аудит upstream](https://github.com/ricardo-le/cf-workers-tgproxy-personal/blob/main/docs/upstream-audit.md) |
+
+Следующие два проекта здесь **не распространяются** — их код не включён. Они
+упомянуты как спецификация протокола и как референсная реализация:
+
+| Референс | Роль | Ссылка |
+| --- | --- | --- |
 | [telegramdesktop/tproxy-server](https://github.com/telegramdesktop/tproxy-server) | официальная спецификация протокола WEB-прокси (`PROTOCOL.md`) | [репозиторий](https://github.com/telegramdesktop/tproxy-server) · [PROTOCOL.md](https://github.com/telegramdesktop/tproxy-server/blob/master/PROTOCOL.md) |
 | [RTHeLL/tg-web-proxy](https://github.com/RTHeLL/tg-web-proxy) | референсная реализация того же протокола (Go) и документация по клиентской части | [репозиторий](https://github.com/RTHeLL/tg-web-proxy) |
 
@@ -580,5 +597,6 @@ secret values were never displayed.
 
 ## Лицензия
 
-GPL-3.0 — см. [LICENSE](LICENSE). Произведено от проектов, перечисленных выше,
-которые сами распространяются под GPL-3.0.
+GPL-3.0 — см. [LICENSE](LICENSE). Произведено от двух распространяемых исходников,
+перечисленных выше (ToiCF/CF-Workers-TGProxy и
+ricardo-le/cf-workers-tgproxy-personal), которые сами распространяются под GPL-3.0.
