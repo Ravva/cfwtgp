@@ -1,0 +1,19 @@
+# Secrets and local state — never commit these.
+.env
+.env.*
+*.dev.vars
+*.local.toml
+secrets.txt
+secret.txt
+*_secret.txt
+*_boot.txt
+new_secret.txt
+new_boot.txt
+
+# Cloudflare / Wrangler
+.wrangler/
+node_modules/
+
+# OS
+.DS_Store
+Thumbs.db
