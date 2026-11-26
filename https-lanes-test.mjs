@@ -437,7 +437,41 @@ function requireSource() {
 
 const sourceText = workerSource;
 
+async function publicHostTests() {
+  env.BASE_PATH = '';
+  const publicHost = 'proxy.example.com';
+  const localEnv = { ...env, SESSIONS: sessions, PUBLIC_HOST: publicHost };
+  const localFetch = (request) => worker.fetch(request, localEnv);
+  const signed = createHmac('sha256', Buffer.from(secret, 'hex'))
+    .update(`tdesktop-web-proxy-bridge-v1\n${publicHost}`)
+    .digest('base64url');
+  const page = await localFetch(new Request(`${origin}/?bridge=${signed}`));
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  assert.ok(html.includes(`https://${publicHost}/`), 'bridge page points at the public host');
+  assert.match(html, /boot="[A-Za-z0-9_-]{43}"/);
+  const boot = /boot="([A-Za-z0-9_-]{43})"/.exec(html)[1];
+  const created = await localFetch(new Request(`${origin}/api/v1/session`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${boot}`, Origin: `https://${publicHost}`, 'Content-Type': 'application/octet-stream' },
+    body: bytes([0x10, 0, 0, 0, 0, 0, 0, 1, 1]),
+  }));
+  assert.equal(created.status, 200, 'public Origin is accepted');
+  const token = created.headers.get('X-Session-Token');
+  const up = await localFetch(new Request(`${origin}/api/v1/up`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, Origin: `https://${publicHost}`, 'Content-Type': 'application/octet-stream', 'X-Lane-ID': '1', 'X-Up-Seq': '1' }, body: frame(1, 1),
+  }));
+  assert.equal(up.status, 204);
+  const foreign = await localFetch(new Request(`${origin}/api/v1/session`, {
+    method: 'POST', headers: { Authorization: `Bearer ${boot}`, Origin: 'https://evil.example', 'Content-Type': 'application/octet-stream' }, body: bytes([0x10, 0, 0, 0, 0, 0, 0, 1, 1]),
+  }));
+  assert.equal(foreign.status, 404, 'foreign Origin stays rejected');
+  await localFetch(new Request(`${origin}/api/v1/session`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}`, Origin: `https://${publicHost}` } }));
+  console.log('PASS public host bridge, Origin and API routing');
+}
+
 await localRouteTests();
+await publicHostTests();
 await coordinatorTests();
 await clientTests();
 await clientAccountingTest();

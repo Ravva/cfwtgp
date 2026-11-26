@@ -301,9 +301,11 @@ const binary = (req) =>
 // Sandboxed WKWebView requests can send Origin: null even with allow-same-origin.
 // This metadata check is followed by signed bootstrap/session/lane authentication;
 // an opaque origin alone never authorizes a request. Keep other origins rejected.
-const originAllowed = (req, url) => {
+const originAllowed = (req, url, publicHost = "") => {
   const origin = req.headers.get("Origin");
-  return origin === null || origin === "null" || origin === url.origin;
+  if (origin === null || origin === "null" || origin === url.origin) return true;
+  if (!publicHost) return false;
+  return origin === `https://${publicHost}` || origin === `http://${publicHost}`;
 };
 function hello(body) {
   if (
@@ -334,14 +336,25 @@ function basePathOf(value) {
   return path;
 }
 const baseOf = (path) => (path ? `/${path}/` : "/");
-const mkCfg = ({ SECRET, BOOT, BASE_PATH }) => {
+const mkCfg = ({ SECRET, BOOT, BASE_PATH, PUBLIC_HOST }) => {
   const secret = String(SECRET || "").trim(),
     boot = String(BOOT || "").trim(),
     basePath = basePathOf(BASE_PATH);
   if (!secret) throw Error();
   if (boot.length < 16) throw Error();
   if (!SECRET || !BOOT) throw Error();
-  return { secret, key: getKey(secret), boot, basePath, base: baseOf(basePath) };
+  let publicHost = "";
+  if (PUBLIC_HOST) {
+    publicHost = hostOf(String(PUBLIC_HOST).trim().toLowerCase());
+  }
+  return {
+    secret,
+    key: getKey(secret),
+    boot,
+    basePath,
+    base: baseOf(basePath),
+    publicHost,
+  };
 };
 async function mkCap(secret, host, basePath = "") {
   const path = basePathOf(basePath);
@@ -354,19 +367,31 @@ async function mkCap(secret, host, basePath = "") {
     : `tdesktop-web-proxy-bridge-v1\n${hostOf(host)}`;
   return b64(await sign(key, txt.encode(context)));
 }
-async function bridge(url, secret, basePath = "") {
+async function bridge(url, secret, basePath = "", publicHost = "") {
   const path = basePathOf(basePath);
   if (url.pathname !== baseOf(path) || url.search.length !== 51) return null;
   const cand = url.search.slice(8);
   if (url.search !== `?bridge=${cand}` || !/^[A-Za-z0-9_-]{43}$/.test(cand))
     return null;
   const host = hostOf(url.hostname);
-  const want = await mkCap(secret, host, path);
-  if (cand.length !== want.length) return null;
   let diff = 0;
-  for (let i = 0; i < want.length; i++)
-    diff |= cand.charCodeAt(i) ^ want.charCodeAt(i);
-  return diff === 0 ? host : null;
+  const want = await mkCap(secret, host, path);
+  if (cand.length === want.length) {
+    for (let i = 0; i < want.length; i++)
+      diff |= cand.charCodeAt(i) ^ want.charCodeAt(i);
+  } else diff = 1;
+  if (!diff) return host;
+  // A fronting proxy may rewrite the Host header, so the client signs the
+  // public hostname while the worker only sees the upstream one.
+  if (publicHost) {
+    const alt = await mkCap(secret, publicHost, path);
+    let altDiff = 0;
+    if (cand.length !== alt.length) return null;
+    for (let i = 0; i < alt.length; i++)
+      altDiff |= cand.charCodeAt(i) ^ alt.charCodeAt(i);
+    if (!altDiff) return publicHost;
+  }
+  return null;
 }
 const sha = async (v) =>
   new Uint8Array(await CRYPTO.subtle.digest("SHA-256", u8(v)));
@@ -1607,7 +1632,7 @@ export class ProxyCoordinator {
       url = new URL(req.url),
       method = req.method;
     this.reap();
-    if (!originAllowed(req, url)) return reply();
+    if (!originAllowed(req, url, cfg.publicHost)) return reply();
     if (url.pathname === "/api/v1/session") {
       const token = bearer(req.headers.get("Authorization"));
       if (method === "POST") {
@@ -1973,7 +1998,7 @@ const route = async (req, env) => {
     let host = null;
     if (method === "GET" && path === cfg.base) {
       try {
-        host = await bridge(url, cfg.secret, cfg.basePath);
+        host = await bridge(url, cfg.secret, cfg.basePath, cfg.publicHost);
       } catch {}
     }
     if (!host) {
@@ -2006,7 +2031,7 @@ const route = async (req, env) => {
     return reply();
   const endpoint = path.slice(apiBase.length);
   if (!["session", "up", "down"].includes(endpoint)) return reply();
-  if (!originAllowed(req, url)) return reply();
+  if (!originAllowed(req, url, cfg.publicHost)) return reply();
   const token = bearer(headers.get("Authorization"));
   if (endpoint === "session") {
     if (method === "POST") {

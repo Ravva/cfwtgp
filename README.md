@@ -115,6 +115,7 @@ workers_dev = true
 
 [vars]
 BASE_PATH = ""                 # optional: tg, apps/Telegram_Web, etc.
+PUBLIC_HOST = ""               # optional: public hostname in front of the Worker
 
 [observability]
 enabled = false
@@ -204,6 +205,18 @@ Add a Custom Domain in the Cloudflare dashboard under
 CNAME at the `workers.dev` address. The host must resolve to Cloudflare.
 Note that the bridge signature is bound to the hostname — after changing the
 domain you must update the `server` field in the client too.
+
+If a fronting proxy (nginx or similar) sits in front of the Worker and rewrites
+the `Host` header, set the public hostname explicitly:
+
+```toml
+[vars]
+PUBLIC_HOST = "web.example.com"
+```
+
+The Worker then accepts a bridge signature made for `PUBLIC_HOST` even though
+it sees the upstream hostname, serves the bridge page pointing at the public
+hostname, and allows the matching `Origin`.
 
 ### 10. Optional: put the bridge under a base path
 
@@ -556,6 +569,18 @@ tg://webproxy?server=your-worker-name.<your-subdomain>.workers.dev&secret=<SECRE
 направьте CNAME на адрес `workers.dev`. Хост должен резолвиться в Cloudflare.
 Учтите, что bridge-подпись привязана к имени хоста — после смены домена поле
 `server` в клиенте тоже нужно обновить.
+
+Если перед воркером стоит фронтирующий прокси (nginx или подобный), который
+переписывает заголовок `Host`, укажите публичное имя явно:
+
+```toml
+[vars]
+PUBLIC_HOST = "web.example.com"
+```
+
+Тогда воркер принимает подпись, посчитанную для `PUBLIC_HOST`, хотя видит имя
+апстрима, отдаёт страницу-мост с публичным адресом и принимает соответствующий
+`Origin`.
 
 ### 10. Необязательно: разместите мост под base path
 

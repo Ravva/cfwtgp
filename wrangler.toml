@@ -5,6 +5,8 @@ workers_dev = true
 
 [vars]
 BASE_PATH = ""
+# Public hostname in front of the Worker (a fronting proxy may rewrite Host).
+PUBLIC_HOST = ""
 
 [observability]
 enabled = false
