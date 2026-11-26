@@ -3,6 +3,9 @@ main = "telegram_webproxy.js"
 compatibility_date = "2026-10-06"
 workers_dev = true
 
+[vars]
+BASE_PATH = ""
+
 [observability]
 enabled = false
 

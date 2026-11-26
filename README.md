@@ -15,9 +15,11 @@
 Telegram WEB proxy (KWS) on Cloudflare Workers.
 
 The Worker acts as a backend for Telegram's WEB proxy type. A Telegram client
-(Desktop / Android) opens a bridge page inside its WebView, opens one WebSocket
-"lane" per logical stream, and the Worker strips the MTProxy transport
-obfuscation layer and relays the payload to Telegram's official KWS endpoints.
+(Desktop / Android) opens a bridge page inside its WebView and exchanges binary
+lane frames over same-origin HTTPS `POST` requests. This avoids exposing a
+client-facing WebSocket upgrade to HTTPS filtering systems. The Worker strips
+the MTProxy transport obfuscation layer and relays the payload to Telegram's
+official KWS endpoints; only the upstream KWS connection remains a WebSocket.
 
 ## Upstream projects
 
@@ -39,6 +41,10 @@ reference implementation:
 | [telegramdesktop/tproxy-server](https://github.com/telegramdesktop/tproxy-server) | official WEB proxy protocol specification (`PROTOCOL.md`) | [repo](https://github.com/telegramdesktop/tproxy-server) · [PROTOCOL.md](https://github.com/telegramdesktop/tproxy-server/blob/master/PROTOCOL.md) |
 | [RTHeLL/tg-web-proxy](https://github.com/RTHeLL/tg-web-proxy) | reference implementation of the same protocol (Go) and client-side documentation | [repo](https://github.com/RTHeLL/tg-web-proxy) |
 
+The client-facing carrier in this repository was changed from upstream's
+WebSocket lanes to HTTPS `/up` + `/down` lanes, and base-path support with the
+v2 bridge signature was added on top of the upstream code.
+
 ## Files
 
 | File | Purpose |
@@ -48,29 +54,37 @@ reference implementation:
 | `diagnose-tgproxy.mjs` | end-to-end diagnostic against a real Telegram DC |
 | `validate-full.mjs` | checks all 5 DCs, session renewal, lane stability |
 | `busy-lane-test.mjs` | long-running lane test under continuous traffic |
-| `verify_bridge.mjs` | verifies the bridge signature against the official vectors |
+| `verify_bridge.mjs` | verifies root and base-path bridge signatures against known vectors |
+| `https-lanes-test.mjs` | local HTTPS-carrier, Durable Object, retry/replay and generated-bridge regression tests; no credentials needed |
 | `LICENSE` | GPL-3.0 |
 
 ## How it works
 
 ```
 Telegram client (Desktop / Android)
-  → loads bridge page  https://<host>/?bridge=<HMAC signature>
-  → POST /api/v1/session           → session token, X-Carrier-Mode: websocket-lanes
-  → GET  /api/v1/ws                → one lane per stream, subprotocol tproxy-lane-v1.<token>.<sid>
+  → loads bridge page  https://<host>/<base-path>/?bridge=<HMAC signature>
+  → POST /api/v1/session           → session token, X-Carrier-Mode: https-lanes
+  → POST /api/v1/up                → OPEN/DATA frames, X-Lane-ID + X-Up-Seq
+  → POST /api/v1/down              → replayed DATA/CLOSE frames, X-Down-Cursor
   → Worker: de-obfuscate → re-sign → dial wss://kws{1..5}[-1].web.telegram.org/apiws
 ```
 
 The Worker only handles the transport layer. The inner MTProto payload stays
-end-to-end encrypted between the client and Telegram.
+end-to-end encrypted between the client and Telegram. Uplink requests are
+idempotent by lane and sequence number; downlink batches remain replayable until
+the client acknowledges them with the next cursor. Empty base path is the
+default. A configured base path isolates the bridge and API under that prefix
+while leaving the personal site at `/`.
 
 ## Requirements
 
 - A Cloudflare account (the free Workers plan is enough).
 - Node.js 22 or newer (for the diagnostic scripts only).
 - A Telegram client that supports the **WEB** proxy type — Telegram Desktop
-  ≥ 7.3.1, or an Android build with `WebProxyTransport`. Ordinary SOCKS5 /
-  MTProxy clients cannot use this proxy type.
+  ≥ 7.3.1, or an Android build with `WebProxyTransport`. Telegram Desktop 7.4.6
+  is the tested version. Base-path links require client support introduced in
+  7.2.8; use the empty base path if your build cannot preserve it. Ordinary
+  SOCKS5 / MTProxy clients cannot use this proxy type.
 
 ## Step-by-step setup
 
@@ -98,6 +112,9 @@ name = "your-worker-name"     # <- change this
 main = "telegram_webproxy.js"
 compatibility_date = "2026-10-06"
 workers_dev = true
+
+[vars]
+BASE_PATH = ""                 # optional: tg, apps/Telegram_Web, etc.
 
 [observability]
 enabled = false
@@ -188,7 +205,38 @@ CNAME at the `workers.dev` address. The host must resolve to Cloudflare.
 Note that the bridge signature is bound to the hostname — after changing the
 domain you must update the `server` field in the client too.
 
-### 10. Verify the whole chain
+### 10. Optional: put the bridge under a base path
+
+Leave `BASE_PATH = ""` for the root deployment. To isolate the proxy from a
+personal site, set a non-secret path such as:
+
+```toml
+[vars]
+BASE_PATH = "apps/Telegram_Web"
+```
+
+The path is case-sensitive, has no leading or trailing slash, and may contain
+only slash-separated segments matching `[A-Za-z0-9][A-Za-z0-9_-]*` (maximum 128
+characters). The bridge moves to `/apps/Telegram_Web/`; `/health`, `/robots.txt`
+and the personal page stay at the root. Redeploy after changing it.
+
+Telegram Desktop base-path links use the v2 bridge signature and a **marked**
+secret: the `secret` query value is unpadded base64url of `0x70` followed by the
+raw bytes represented by the `SECRET` hex string. Do not use the ordinary hex
+value in a prefixed proxy link:
+
+```text
+tg://webproxy?server=<hostname>&secret=<BASE64URL_MARKED_SECRET>
+```
+
+The Worker still stores the original hex `SECRET`. To diagnose a prefixed
+deployment, pass the same path as the third argument:
+
+```bash
+node diagnose-tgproxy.mjs your-worker-name.<your-subdomain>.workers.dev apps/Telegram_Web
+```
+
+### 11. Verify the whole chain
 
 ```bash
 node diagnose-tgproxy.mjs your-worker-name.<your-subdomain>.workers.dev
@@ -199,8 +247,8 @@ The script prompts for the secret (input is not echoed) and runs five stages:
 ```
 [通过] 健康检查：HTTP 200，variant=personal-fixed
 [通过] 桥页面与 SECRET 签名：已获得签名 bootstrap
-[通过] Durable Object 会话：POST HTTP 200，响应头与 WELCOME 帧正确
-[通过] Worker WebSocket：WebSocket 已升级，子协议正确
+[通过] Durable Object 会话：POST HTTP 200，X-Carrier-Mode=https-lanes，WELCOME 正确
+[通过] HTTPS carrier：OPEN /up 幂等重试通过
 [通过] Telegram 上游协议响应：收到有效 resPQ，随机 nonce 校验通过（DC 2）
 ```
 
@@ -214,9 +262,9 @@ machine through the Worker up to Telegram is working.
 | --- | --- | --- |
 | `/health` returns `500` | missing or malformed `SECRET` / `BOOT` / `SESSIONS` | re-upload the secrets; check `BOOT` is ≥ 16 chars; redeploy |
 | Bridge page is blank | expected — the root page is not a login page | open it only through a client that computes the bridge signature |
-| `POST /api/v1/session` returns `503` | session quota reached (4 live sessions per host) | close the proxy on the other devices and wait for the idle lease to expire |
+| `POST /api/v1/session` returns `503` | session quota reached (16 live sessions per host/base) | close the proxy on the other devices and wait for the idle lease to expire |
 | `POST /api/v1/session` returns `404` | `SECRET` mismatch, rejected `Origin`, or malformed `HELLO` | confirm the client's secret matches the Worker exactly; check the `Origin` header |
-| Client shows "connecting" forever | the client does not support the WEB proxy type | use Telegram Desktop ≥ 7.3.1 or a supported Android build |
+| Client shows "connecting" forever | unsupported WEB client, stale bridge, or wrong base path | use Telegram Desktop ≥ 7.3.1 (7.4.6 tested), or a supported Android build; check `BASE_PATH` |
 | Frequent reconnects | an old deployment is still serving the client | redeploy, then disable and re-enable the proxy in the client so it reloads the bridge page |
 
 Useful commands:
@@ -224,8 +272,9 @@ Useful commands:
 ```bash
 wrangler tail            # live request log
 wrangler deployments list
-node validate-full.mjs   # all DCs + renewal + lane stability
-node busy-lane-test.mjs  # long lane test under continuous traffic
+node https-lanes-test.mjs # local regression tests, no secrets or deployment
+TGPROXY_HOST=<hostname> TGPROXY_SECRET=<32-hex> node validate-full.mjs
+TGPROXY_HOST=<hostname> TGPROXY_SECRET=<32-hex> node busy-lane-test.mjs
 ```
 
 ## Prompt for an AI agent (Wrangler CLI)
@@ -243,8 +292,9 @@ SOURCE OF TRUTH
   GPL-3.0 redistribution of upstream projects whose protocol details are
   subtle (MTProxy obfuscation re-signing, AES-CTR keystream continuity,
   Durable Object session coordination).
-- `wrangler.toml` holds the Durable Object binding and the SQLite migration.
-  Only the `name` field should change.
+- `wrangler.toml` holds the Durable Object binding, SQLite migration and
+  optional non-secret `BASE_PATH`. Change `name`; change `BASE_PATH` only if I
+  explicitly request a prefixed deployment.
 
 GOAL
 Deploy this Worker to my Cloudflare account and give me a working proxy link.
@@ -268,16 +318,21 @@ STEPS
 7. Verify: `curl https://<hostname>/health` must return
    `{"ok":true,"variant":"personal-fixed"}`. A 500 means a binding is missing or
    malformed — check that SECRET and BOOT are set and that BOOT is >= 16 chars.
-8. Run the bundled end-to-end diagnostic:
-     node diagnose-tgproxy.mjs <hostname>
-   It prompts for the secret and runs five stages (health, bridge signature,
-   Durable Object session, WebSocket lane, real Telegram DC 2 resPQ with nonce
-   verification). Every stage must pass. If a stage fails, diagnose it from the
-   Worker source before changing anything.
-9. Print the connection link for the Telegram client (WEB proxy type):
+8. Run the local regression suite: `node https-lanes-test.mjs`. Then run the
+   bundled end-to-end diagnostic:
+     node diagnose-tgproxy.mjs <hostname> [BASE_PATH]
+   It prompts for the original hex secret and runs five stages (health, v1/v2
+   bridge signature, Durable Object session, HTTPS /up idempotency, real
+   Telegram DC 2 resPQ with nonce verification). Every stage must pass. If a
+   stage fails, diagnose it from the Worker source before changing anything.
+9. Print the connection link for the Telegram client (WEB proxy type). With an
+   empty BASE_PATH use:
      tg://webproxy?server=<hostname>&secret=<SECRET>
-   and tell me to set the client proxy type to WEB, server = hostname only
-   (no https://, no port, no path), secret = SECRET, HTTPS/443.
+   With a non-empty BASE_PATH, the secret query value must be unpadded base64url
+   of 0x70 followed by the raw bytes of SECRET, and the link is:
+     tg://webproxy?server=<hostname>&secret=<BASE64URL_MARKED_SECRET>
+   In either case the client proxy type is WEB, server = hostname only (no
+   https://, no port, no path), HTTPS/443.
 
 SECURITY RULES — these are hard requirements
 - NEVER print, echo, log, or write SECRET or BOOT into any file, including
@@ -294,8 +349,8 @@ SECURITY RULES — these are hard requirements
 
 FINAL REPORT
 Give me: the deployed hostname, the `/health` response, the pass/fail result
-of each diagnostic stage, and the `tg://webproxy` link. State plainly which
-secret values were never displayed.
+of each diagnostic stage, and the correct root or marked-secret `tg://webproxy`
+link. State plainly which secret values were never displayed.
 ```
 
 ## License
@@ -313,10 +368,12 @@ which are themselves GPL-3.0.
 Telegram WEB proxy (KWS) на базе Cloudflare Workers.
 
 Воркер выступает бэкендом для WEB-прокси типа в Telegram. Клиент Telegram
-(Desktop / Android) открывает страницу-мост в своём WebView, поднимает по
-одному WebSocket-«lane» на каждый логический поток, а воркер снимает транспортный
-слой обфускации MTProxy и переадресует полезную нагрузку в официальные
-KWS-эндпоинты Telegram. Отдельный VPS и MTProxy-бэкенд не нужны.
+(Desktop / Android) открывает страницу-мост в своём WebView и обменивается
+бинарными lane-кадрами через same-origin HTTPS `POST`. Клиентский WebSocket
+upgrade не используется, поэтому его проще пропускать через HTTPS-фильтры.
+Воркер снимает транспортный слой обфускации MTProxy и переадресует полезную
+нагрузку в официальные KWS-эндпоинты Telegram; WebSocket остаётся только на
+исходящем соединении к KWS. Отдельный VPS и MTProxy-бэкенд не нужны.
 
 ## Исходные репозитории
 
@@ -336,6 +393,10 @@ KWS-эндпоинты Telegram. Отдельный VPS и MTProxy-бэкенд 
 | [telegramdesktop/tproxy-server](https://github.com/telegramdesktop/tproxy-server) | официальная спецификация протокола WEB-прокси (`PROTOCOL.md`) | [репозиторий](https://github.com/telegramdesktop/tproxy-server) · [PROTOCOL.md](https://github.com/telegramdesktop/tproxy-server/blob/master/PROTOCOL.md) |
 | [RTHeLL/tg-web-proxy](https://github.com/RTHeLL/tg-web-proxy) | референсная реализация того же протокола (Go) и документация по клиентской части | [репозиторий](https://github.com/RTHeLL/tg-web-proxy) |
 
+Клиентский транспорт в этом репозитории изменён относительно upstream: вместо
+WebSocket-lane используются HTTPS-lane (`/up` + `/down`), а поверх исходного кода
+добавлена поддержка base path с bridge-подписью v2.
+
 ## Файлы
 
 | Файл | Назначение |
@@ -345,28 +406,36 @@ KWS-эндпоинты Telegram. Отдельный VPS и MTProxy-бэкенд 
 | `diagnose-tgproxy.mjs` | сквозная диагностика до реального DC Telegram |
 | `validate-full.mjs` | проверка всех 5 DC, продления сессии и стабильности lane |
 | `busy-lane-test.mjs` | длительный тест lane при непрерывном трафике |
-| `verify_bridge.mjs` | сверка bridge-подписи с официальными векторами |
+| `verify_bridge.mjs` | сверка root/base-path bridge-подписей с известными векторами |
+| `https-lanes-test.mjs` | локальные регрессионные тесты HTTPS-carrier, Durable Object, retry/replay и сгенерированного моста без секретов |
 | `LICENSE` | GPL-3.0 |
 
 ## Как это работает
 
 ```
 Клиент Telegram (Desktop / Android)
-  → открывает страницу-мост  https://<хост>/?bridge=<HMAC-подпись>
-  → POST /api/v1/session           → session-токен, X-Carrier-Mode: websocket-lanes
-  → GET  /api/v1/ws                → по lane на поток, подпротокол tproxy-lane-v1.<token>.<sid>
+  → открывает страницу-мост  https://<хост>/<base-path>/?bridge=<HMAC-подпись>
+  → POST /api/v1/session           → session-токен, X-Carrier-Mode: https-lanes
+  → POST /api/v1/up                → OPEN/DATA-кадры, X-Lane-ID + X-Up-Seq
+  → POST /api/v1/down              → повторная доставка DATA/CLOSE, X-Down-Cursor
   → Воркер: снимает обфускацию → пересобирает заголовок → дозвон wss://kws{1..5}[-1].web.telegram.org/apiws
 ```
 
 Воркер работает только на транспортном уровне. Внутренняя полезная нагрузка
-MTProto остаётся сквозным шифрованием между клиентом и Telegram.
+MTProto остаётся сквозным шифрованием между клиентом и Telegram. uplink
+идемпотентен по lane и номеру последовательности; downlink-пакет повторяется,
+пока клиент не подтвердит его следующим cursor. Пустой base path используется
+по умолчанию. Настроенный префикс изолирует мост и API, оставляя личную
+страницу на `/`.
 
 ## Требования
 
 - Аккаунт Cloudflare (бесплатного тарифа Workers достаточно).
 - Node.js 22 или новее (только для диагностических скриптов).
 - Клиент Telegram с поддержкой типа прокси **WEB** — Telegram Desktop
-  ≥ 7.3.1 либо Android-сборка с `WebProxyTransport`. Обычные SOCKS5 /
+  ≥ 7.3.1 либо Android-сборка с `WebProxyTransport`. Проверена версия Telegram
+  Desktop 7.4.6. Ссылки с base path требуют поддержки, появившейся в 7.2.8;
+  если сборка её не поддерживает, оставьте base path пустым. Обычные SOCKS5 /
   MTProxy-клиенты этот тип прокси использовать не могут.
 
 ## Пошаговая настройка
@@ -395,6 +464,9 @@ name = "your-worker-name"     # <- измените это
 main = "telegram_webproxy.js"
 compatibility_date = "2026-10-06"
 workers_dev = true
+
+[vars]
+BASE_PATH = ""                 # необязательно: tg, apps/Telegram_Web и т. п.
 
 [observability]
 enabled = false
@@ -485,7 +557,38 @@ tg://webproxy?server=your-worker-name.<your-subdomain>.workers.dev&secret=<SECRE
 Учтите, что bridge-подпись привязана к имени хоста — после смены домена поле
 `server` в клиенте тоже нужно обновить.
 
-### 10. Проверьте всю цепочку
+### 10. Необязательно: разместите мост под base path
+
+Для root-развёртывания оставьте `BASE_PATH = ""`. Чтобы отделить прокси от
+личной страницы, задайте несекретный путь:
+
+```toml
+[vars]
+BASE_PATH = "apps/Telegram_Web"
+```
+
+Путь регистрозависим, без начального и конечного `/`; допускаются только
+сегменты через `/`, соответствующие `[A-Za-z0-9][A-Za-z0-9_-]*`, не длиннее
+128 символов. Мост переедет на `/apps/Telegram_Web/`, а `/health`, `/robots.txt`
+и личная страница останутся в корне. После изменения задеплойте заново.
+
+В ссылках Telegram Desktop с base path используется bridge-подпись v2 и
+**помеченный** секрет: параметр `secret` — это base64url без выравнивания от
+`0x70` и исходных байтов, представленных hex-строкой `SECRET`. Обычное hex-значение
+в ссылке с префиксом использовать нельзя:
+
+```text
+tg://webproxy?server=<hostname>&secret=<BASE64URL_MARKED_SECRET>
+```
+
+Воркер при этом продолжает хранить исходный hex `SECRET`. Для диагностики
+передайте тот же путь третьим аргументом:
+
+```bash
+node diagnose-tgproxy.mjs your-worker-name.<your-subdomain>.workers.dev apps/Telegram_Web
+```
+
+### 11. Проверьте всю цепочку
 
 ```bash
 node diagnose-tgproxy.mjs your-worker-name.<your-subdomain>.workers.dev
@@ -496,8 +599,8 @@ node diagnose-tgproxy.mjs your-worker-name.<your-subdomain>.workers.dev
 ```
 [通过] 健康检查：HTTP 200，variant=personal-fixed
 [通过] 桥页面与 SECRET 签名：已获得签名 bootstrap
-[通过] Durable Object 会话：POST HTTP 200，响应头与 WELCOME 帧正确
-[通过] Worker WebSocket：WebSocket 已升级，子协议正确
+[通过] Durable Object 会话：POST HTTP 200，X-Carrier-Mode=https-lanes，WELCOME 正确
+[通过] HTTPS carrier：OPEN /up 幂等重试通过
 [通过] Telegram 上游协议响应：收到有效 resPQ，随机 nonce 校验通过（DC 2）
 ```
 
@@ -511,9 +614,9 @@ node diagnose-tgproxy.mjs your-worker-name.<your-subdomain>.workers.dev
 | --- | --- | --- |
 | `/health` отдаёт `500` | не привязан или неверно задан `SECRET` / `BOOT` / `SESSIONS` | перезалейте секреты; проверьте, что `BOOT` ≥ 16 символов; задеплойте заново |
 | Страница-мост пустая | так и задумано — корневая страница не является страницей входа | открывайте её только из клиента, который вычисляет bridge-подпись |
-| `POST /api/v1/session` отдаёт `503` | исчерпан лимит сессий (4 живые сессии на хост) | выключите прокси на других устройствах и дождитесь истечения idle-аренды |
+| `POST /api/v1/session` отдаёт `503` | исчерпан лимит сессий (16 живых сессий на хост/base path) | выключите прокси на других устройствах и дождитесь истечения idle-аренды |
 | `POST /api/v1/session` отдаёт `404` | несовпадение `SECRET`, отклонённый `Origin` или некорректный `HELLO` | убедитесь, что секрет клиента точно совпадает с секретом воркера; проверьте заголовок `Origin` |
-| Клиент вечно показывает «подключение» | клиент не поддерживает тип прокси WEB | используйте Telegram Desktop ≥ 7.3.1 или поддерживаемую Android-сборку |
+| Клиент вечно показывает «подключение» | неподдерживаемый WEB-клиент, старый мост или неверный base path | используйте Telegram Desktop ≥ 7.3.1 (проверен 7.4.6) или поддерживаемую Android-сборку; проверьте `BASE_PATH` |
 | Частые переподключения | клиенту всё ещё отвечает старая версия | задеплойте заново, затем выключите и включите прокси в клиенте, чтобы он перезагрузил страницу-мост |
 
 Полезные команды:
@@ -521,8 +624,9 @@ node diagnose-tgproxy.mjs your-worker-name.<your-subdomain>.workers.dev
 ```bash
 wrangler tail            # журнал запросов в реальном времени
 wrangler deployments list
-node validate-full.mjs   # все DC + продление сессии + стабильность lane
-node busy-lane-test.mjs  # длительный тест lane при непрерывном трафике
+node https-lanes-test.mjs # локальные регрессионные тесты, без секретов и деплоя
+TGPROXY_HOST=<hostname> TGPROXY_SECRET=<32-hex> node validate-full.mjs
+TGPROXY_HOST=<hostname> TGPROXY_SECRET=<32-hex> node busy-lane-test.mjs
 ```
 
 ## Промпт для ИИ-агента (Wrangler CLI)
@@ -540,8 +644,9 @@ SOURCE OF TRUTH
   GPL-3.0 redistribution of upstream projects whose protocol details are
   subtle (MTProxy obfuscation re-signing, AES-CTR keystream continuity,
   Durable Object session coordination).
-- `wrangler.toml` holds the Durable Object binding and the SQLite migration.
-  Only the `name` field should change.
+- `wrangler.toml` holds the Durable Object binding, SQLite migration and
+  optional non-secret `BASE_PATH`. Change `name`; change `BASE_PATH` only if I
+  explicitly request a prefixed deployment.
 
 GOAL
 Deploy this Worker to my Cloudflare account and give me a working proxy link.
@@ -565,16 +670,21 @@ STEPS
 7. Verify: `curl https://<hostname>/health` must return
    `{"ok":true,"variant":"personal-fixed"}`. A 500 means a binding is missing or
    malformed — check that SECRET and BOOT are set and that BOOT is >= 16 chars.
-8. Run the bundled end-to-end diagnostic:
-     node diagnose-tgproxy.mjs <hostname>
-   It prompts for the secret and runs five stages (health, bridge signature,
-   Durable Object session, WebSocket lane, real Telegram DC 2 resPQ with nonce
-   verification). Every stage must pass. If a stage fails, diagnose it from the
-   Worker source before changing anything.
-9. Print the connection link for the Telegram client (WEB proxy type):
+8. Run the local regression suite: `node https-lanes-test.mjs`. Then run the
+   bundled end-to-end diagnostic:
+     node diagnose-tgproxy.mjs <hostname> [BASE_PATH]
+   It prompts for the original hex secret and runs five stages (health, v1/v2
+   bridge signature, Durable Object session, HTTPS /up idempotency, real
+   Telegram DC 2 resPQ with nonce verification). Every stage must pass. If a
+   stage fails, diagnose it from the Worker source before changing anything.
+9. Print the connection link for the Telegram client (WEB proxy type). With an
+   empty BASE_PATH use:
      tg://webproxy?server=<hostname>&secret=<SECRET>
-   and tell me to set the client proxy type to WEB, server = hostname only
-   (no https://, no port, no path), secret = SECRET, HTTPS/443.
+   With a non-empty BASE_PATH, the secret query value must be unpadded base64url
+   of 0x70 followed by the raw bytes of SECRET, and the link is:
+     tg://webproxy?server=<hostname>&secret=<BASE64URL_MARKED_SECRET>
+   In either case the client proxy type is WEB, server = hostname only (no
+   https://, no port, no path), HTTPS/443.
 
 SECURITY RULES — these are hard requirements
 - NEVER print, echo, log, or write SECRET or BOOT into any file, including
@@ -591,8 +701,8 @@ SECURITY RULES — these are hard requirements
 
 FINAL REPORT
 Give me: the deployed hostname, the `/health` response, the pass/fail result
-of each diagnostic stage, and the `tg://webproxy` link. State plainly which
-secret values were never displayed.
+of each diagnostic stage, and the correct root or marked-secret `tg://webproxy`
+link. State plainly which secret values were never displayed.
 ```
 
 ## Лицензия

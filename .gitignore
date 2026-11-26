@@ -14,6 +14,9 @@ new_boot.txt
 .wrangler/
 node_modules/
 
+# Local agent notes and diagnostics
+.qoder/
+
 # OS
 .DS_Store
 Thumbs.db

@@ -6,9 +6,9 @@ const CFG = {
   upPack: 20 * 1024,
   dnMs: 1,
   tokenMs: 30 * 60 * 1000,
-  idleMs: 30 * 60 * 1000,
+  idleMs: 15 * 60 * 1000,
   renewMs: 5 * 60 * 1000,
-  maxSessions: 4,
+  maxSessions: 16,
   maxRecords: 256,
   maxLanes: 32,
   maxUsed: 4096,
@@ -17,6 +17,8 @@ const CFG = {
   totalBytes: 32 * 1024 * 1024,
   totalItems: 8192,
   openMs: 30000,
+  carrierBytes: 2 * 1024 * 1024,
+  pollMs: 20000,
 };
 export default { fetch: (req, env) => route(req, env) };
 const txt = new TextEncoder(),
@@ -97,7 +99,8 @@ const wake = (st) => {
   st.wake = null;
   ok?.();
 };
-const isType = (t) => t === 1 || t === 2 || t === 3 || t === 4 || t === 17;
+const isType = (t) =>
+  t === 1 || t === 2 || t === 3 || t === 4 || t === 5 || t === 6 || t === 17;
 function enc(type, sid, data = nil) {
   const body = u8(data);
   if (!isType(type)) throw RangeError();
@@ -159,6 +162,10 @@ function check(frame) {
     return 0;
   }
   if (type === 4) return win(data);
+  if (type === 6) {
+    if (frame.sid !== 0) throw Error();
+    return 0;
+  }
   throw Error();
 }
 const i16 = (b, o) => ((b[o] | (b[o + 1] << 8)) << 16) >> 16;
@@ -256,6 +263,7 @@ async function mkToken(boot, kind, expAt, nonce) {
   const exp = Math.ceil(expAt / 1000);
   new DataView(body.buffer).setUint32(0, exp, false);
   body.set(nonce, 4);
+  body.set(rand(3), 13);
   const token = new Uint8Array(32);
   token.set(body);
   token.set(await mac(boot, kind, body), body.byteLength);
@@ -263,8 +271,9 @@ async function mkToken(boot, kind, expAt, nonce) {
 }
 const mkBoot = async (boot) =>
   mkToken(boot, "bootstrap", Date.now() + 2 * 60 * 1000, rand(12));
-async function verify(v, boot, kind, allowExpired = false) {
+async function verify(v, boot, kind, allowExpired = false, expected = null) {
   if (typeof v !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(v)) return false;
+  if (expected !== null && v !== expected) return false;
   let token;
   try {
     token = un64(v);
@@ -312,37 +321,47 @@ function hello(body) {
     throw Error();
   }
 }
-const protos = (req) =>
-  (req.headers.get("Sec-WebSocket-Protocol") ?? "")
-    .split(",")
-    .map((v) => v.trim())
-    .filter(Boolean);
-const mkCfg = ({ SECRET, BOOT }) => {
+function basePathOf(value) {
+  const path = String(value ?? "").trim();
+  if (!path) return "";
+  if (
+    path.length > 128 ||
+    !path
+      .split("/")
+      .every((part) => /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(part))
+  )
+    throw Error();
+  return path;
+}
+const baseOf = (path) => (path ? `/${path}/` : "/");
+const mkCfg = ({ SECRET, BOOT, BASE_PATH }) => {
   const secret = String(SECRET || "").trim(),
-    boot = String(BOOT || "").trim();
+    boot = String(BOOT || "").trim(),
+    basePath = basePathOf(BASE_PATH);
   if (!secret) throw Error();
   if (boot.length < 16) throw Error();
   if (!SECRET || !BOOT) throw Error();
-  return { secret, key: getKey(secret), boot };
+  return { secret, key: getKey(secret), boot, basePath, base: baseOf(basePath) };
 };
-async function mkCap(secret, host) {
+async function mkCap(secret, host, basePath = "") {
+  const path = basePathOf(basePath);
   const key = macKey(
     getKey(secret, true),
     `bridge:${String(secret).trim().toLowerCase()}`,
   );
-  const sig = await sign(
-    key,
-    txt.encode(`tdesktop-web-proxy-bridge-v1\n${hostOf(host)}`),
-  );
-  return b64(sig);
+  const context = path
+    ? `tdesktop-web-proxy-bridge-v2\n${hostOf(host)}\n${path}`
+    : `tdesktop-web-proxy-bridge-v1\n${hostOf(host)}`;
+  return b64(await sign(key, txt.encode(context)));
 }
-async function bridge(url, secret) {
-  if (url.pathname !== "/" || url.search.length !== 51) return null;
+async function bridge(url, secret, basePath = "") {
+  const path = basePathOf(basePath);
+  if (url.pathname !== baseOf(path) || url.search.length !== 51) return null;
   const cand = url.search.slice(8);
   if (url.search !== `?bridge=${cand}` || !/^[A-Za-z0-9_-]{43}$/.test(cand))
     return null;
   const host = hostOf(url.hostname);
-  const want = await mkCap(secret, host);
+  const want = await mkCap(secret, host, path);
   if (cand.length !== want.length) return null;
   let diff = 0;
   for (let i = 0; i < want.length; i++)
@@ -910,43 +929,23 @@ const mkSession = ({
   lease,
   budget = mkBudget(),
   onActivity = () => {},
+  output,
 }) => {
-  let sock = null,
-    closed = false,
+  if (typeof output !== "function") throw Error();
+  let closed = false,
     tx = Promise.resolve(),
     cur = null;
-  let openTimer = setTimeout(() => close(1008), CFG.openMs);
-  const attach = (ws) => {
-    if (sock || closed) throw Error();
-    sock = ws;
-    ws.binaryType = "arraybuffer";
-    ws.accept({ allowHalfOpen: true });
-    ws.addEventListener("message", (e) => {
-      if (closed) return;
-      try {
-        onData(e.data);
-      } catch {
-        close(1008);
-      }
-    });
-    ws.addEventListener("close", () => close());
-    ws.addEventListener("error", () => close());
-  };
-  const onData = (v) => {
+  const openTimer = setTimeout(() => close(), CFG.openMs);
+  const receive = (body) => {
     if (closed) return;
-    if (lease?.deleted) {
-      return close(1000);
-    }
-    if (typeof v === "string") throw Error();
-    const b = v instanceof Uint8Array ? v : new Uint8Array(v);
-    if (!b.byteLength || b.byteLength > 2 * 1024 * 1024) {
-      throw Error();
-    }
+    if (lease?.deleted) return close();
+    const b = u8(body);
+    if (!b.byteLength || b.byteLength > CFG.carrierBytes) throw Error();
     for (const frame of frames(b)) {
       if (closed) return;
       const delta = check(frame);
       onActivity();
-      if (frame.sid !== sid) throw Error();
+      if (frame.sid !== sid || sid === 0) throw Error();
       if (!cur && frame.type !== 1) throw Error();
       if (frame.type !== 1 && cur?.closed) continue;
       if (frame.type === 1) open();
@@ -959,10 +958,10 @@ const mkSession = ({
   const send = (type, data = nil) => {
     const out = enc(type, sid, data);
     const st = type === 2 || type === 4 ? cur : null;
-    tx = tx.then(() => {
+    tx = tx.then(async () => {
       if (closed) throw Error();
       if ((type === 2 || type === 4) && (!st || st.closed)) return;
-      sock.send(out);
+      await output(out);
     });
     return tx;
   };
@@ -993,10 +992,7 @@ const mkSession = ({
     const st = cur;
     if (!st || st.closed) throw Error();
     const n = data.byteLength;
-    if (n > st.in) throw Error();
-    if (st.pItems >= CFG.laneItems) {
-      throw Error();
-    }
+    if (n > st.in || st.pItems >= CFG.laneItems) throw Error();
     budget.reserve(n, 1);
     st.in -= n;
     st.pItems++;
@@ -1068,60 +1064,301 @@ const mkSession = ({
       );
     else close();
   };
-  const close = (code = 1000, reason = "") => {
+  const close = () => {
     if (closed) return;
     closed = true;
     clearTimeout(openTimer);
     if (cur) stop(cur);
     cur = null;
-    try {
-      sock?.close(code, reason);
-    } catch {}
     onClose?.();
     onClose = null;
   };
-  return { attach, close };
+  return { receive, close, get closed() { return closed; } };
 };
-function mkPage(host, boot) {
+const protocolError = () => Object.assign(Error("protocol"), { protocol: true });
+const sameBytes = (a, b) => {
+  if (!a || !b || a.byteLength !== b.byteLength) return false;
+  let diff = 0;
+  for (let i = 0; i < a.byteLength; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+};
+const mkCarrier = ({
+  sid,
+  secret,
+  lease,
+  budget,
+  onActivity,
+  onProtocol,
+}) => {
+  const pending = [];
+  let head = 0,
+    pendingBytes = 0,
+    pendingItems = 0,
+    unacked = null,
+    unackedBytes = 0,
+    unackedItems = 0,
+    unackedBase = 0n,
+    cursor = 0n,
+    lastSequence = 0n,
+    lastDigest = null,
+    closed = false,
+    destroyed = false,
+    activePoll = null;
+  const trim = () => {
+    if (head === pending.length) {
+      pending.length = head = 0;
+    } else if (head >= 256 && head * 2 >= pending.length) {
+      pending.splice(0, head);
+      head = 0;
+    }
+  };
+  const releaseUnacked = () => {
+    if (!unacked) return;
+    budget.release(unackedBytes, unackedItems);
+    unacked = null;
+    unackedBytes = unackedItems = 0;
+  };
+  const releasePending = () => {
+    if (pendingBytes || pendingItems)
+      budget.release(pendingBytes, pendingItems);
+    pending.length = head = pendingBytes = pendingItems = 0;
+  };
+  const empty = (value) => ({
+    body: null,
+    cursor: String(value),
+    closed: false,
+  });
+  const cleanupPoll = (token) => {
+    if (activePoll !== token) return;
+    activePoll = null;
+    clearTimeout(token.timer);
+    token.signal?.removeEventListener("abort", token.abort);
+  };
+  const finishPoll = (token, result) => {
+    if (activePoll !== token) return;
+    cleanupPoll(token);
+    token.resolve(result);
+  };
+  const takeBatch = () => {
+    let size = 0,
+      items = 0,
+      end = head;
+    while (end < pending.length && items < 4096) {
+      const next = pending[end];
+      if (items && size + next.byteLength > CFG.carrierBytes) break;
+      size += next.byteLength;
+      items++;
+      end++;
+    }
+    const body = new Uint8Array(size);
+    let offset = 0;
+    for (let i = head; i < end; i++) {
+      body.set(pending[i], offset);
+      offset += pending[i].byteLength;
+    }
+    for (let i = head; i < end; i++) pending[i] = null;
+    head = end;
+    pendingBytes -= size;
+    pendingItems -= items;
+    trim();
+    unacked = body;
+    unackedBytes = size;
+    unackedItems = items;
+    unackedBase = cursor;
+    cursor++;
+    return { body, cursor: String(cursor), closed: false };
+  };
+  const checkPoll = (token) => {
+    if (activePoll !== token) return;
+    if (pending.length) return finishPoll(token, takeBatch());
+    if (closed)
+      return finishPoll(token, {
+        body: null,
+        cursor: String(token.cursor),
+        closed: sid !== 0,
+      });
+  };
+  const queue = (out) => {
+    const bytes = u8(out);
+    if (
+      bytes.byteLength > CFG.carrierBytes ||
+      pendingBytes + unackedBytes + bytes.byteLength > CFG.laneBytes ||
+      pendingItems + unackedItems >= CFG.laneItems
+    )
+      throw Error("lane queue limit");
+    budget.reserve(bytes.byteLength, 1);
+    pending.push(bytes);
+    pendingBytes += bytes.byteLength;
+    pendingItems++;
+    trim();
+    activePoll?.check();
+  };
+  let session = null;
+  if (sid)
+    session = mkSession({
+      secret,
+      sid,
+      lease,
+      budget,
+      onActivity,
+      output: (out) => {
+        try {
+          queue(out);
+        } catch (error) {
+          fail();
+          throw error;
+        }
+      },
+      onClose: () => {
+        closed = true;
+        activePoll?.check();
+      },
+    });
+  const fail = () => {
+    if (destroyed) return;
+    closed = true;
+    releasePending();
+    releaseUnacked();
+    session?.close();
+    activePoll?.check();
+    onProtocol();
+  };
+  const up = async (body, values, sequence) => {
+    const digest = await sha(body);
+    if (sequence === lastSequence) {
+      if (!sameBytes(digest, lastDigest)) fail();
+      else return;
+      throw protocolError();
+    }
+    if (sequence !== lastSequence + 1n) {
+      fail();
+      throw protocolError();
+    }
+    if (sid && !closed) {
+      try {
+        session.receive(body);
+      } catch {
+        fail();
+        throw protocolError();
+      }
+    }
+    lastSequence = sequence;
+    lastDigest = digest;
+  };
+  const down = async (value, signal) => {
+    if (unacked) {
+      if (value === unackedBase)
+        return { body: unacked, cursor: String(cursor), closed: false };
+      if (value !== cursor) {
+        fail();
+        throw protocolError();
+      }
+      releaseUnacked();
+    } else if (value !== cursor) {
+      fail();
+      throw protocolError();
+    }
+    if (activePoll) finishPoll(activePoll, empty(activePoll.cursor));
+    if (pending.length) return takeBatch();
+    if (closed) return { body: null, cursor: String(value), closed: sid !== 0 };
+    if (signal?.aborted) throw signal.reason || Error();
+    return new Promise((resolve, reject) => {
+      const token = {
+        cursor: value,
+        signal,
+        resolve,
+        reject,
+        timer: null,
+        abort: null,
+        check: null,
+      };
+      token.check = () => checkPoll(token);
+      token.abort = () => {
+        if (activePoll !== token) return;
+        cleanupPoll(token);
+        reject(signal.reason || Error());
+      };
+      activePoll = token;
+      token.timer = setTimeout(() => {
+        if (activePoll !== token) return;
+        checkPoll(token);
+        if (activePoll === token) finishPoll(token, empty(token.cursor));
+      }, CFG.pollMs);
+      signal?.addEventListener("abort", token.abort, { once: true });
+      checkPoll(token);
+    });
+  };
+  const close = () => {
+    if (destroyed) return;
+    destroyed = true;
+    closed = true;
+    session?.close();
+    releasePending();
+    releaseUnacked();
+    activePoll && finishPoll(activePoll, empty(activePoll.cursor));
+  };
+  const reject = () => {
+    queue(enc(3, sid));
+    closed = true;
+    activePoll?.check();
+  };
+  return {
+    sid,
+    up,
+    down,
+    close,
+    reject,
+    parse: (body) => parseLaneBody(body, sid),
+    get closed() { return closed; },
+  };
+};
+function mkPage(host, boot, basePath = "") {
   const nonce = b64(rand(18));
-  const body = `<script nonce="__NONCE__">
-(()=>{'use strict'; const origin=__ORIGIN__,boot=__BOOTSTRAP__;
-const aNonce=/^#android=([A-Za-z0-9_-]{43})$/.exec(location.hash)?.[1]??''; history.replaceState(null,'',location.pathname);
-let init=false,closed=false,port=null,token='',started=false,delSent=false,refreshJob=null,refreshTimer=0; let qBytes=0,qItems=0;
-const lanes=new Map(),used=new Set(),qMax=33554432,iMax=16384,msgMax=2097152; const laneMax=8388608,laneItems=1024;
+  const body = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connection</title></head><body><script nonce="__NONCE__">
+(()=>{'use strict';
+const relayBase=__RELAY_BASE__,boot=__BOOTSTRAP__,batchLimit=__BATCH_LIMIT__;
+const aNonce=/^#android=([A-Za-z0-9_-]{43})$/.exec(location.hash)?.[1]??'';history.replaceState(null,'',location.pathname);
+let init=false,closed=false,port=null,sessionToken='',createStarted=false,delSent=false,refreshJob=null,refreshTimer=0,qBytes=0,qItems=0;
+const pending=[],lanes=new Map(),closedLanes=new Set(),closedOrder=[],qMax=33554432,iMax=16384,msgMax=2097152,laneMax=8388608,laneItems=1024,closedLaneLimit=4096;
 const state=st=>port&&!closed&&port.postMessage({t:'status',state:st});
-const opts=(method,token,body,keepalive)=>({ method,body,keepalive:!!keepalive,mode:'same-origin',credentials:'omit',cache:'no-store',redirect:'error',referrerPolicy:'no-referrer', headers:{...(token&&{Authorization:'Bearer '+token}),...(body&&{'Content-Type':'application/octet-stream'})} });
-function check(v){ if(!(v instanceof ArrayBuffer)||!v.byteLength||v.byteLength>msgMax)throw Error(); const view=new DataView(v);let o=0,frames=0; while(o<v.byteLength){ if(v.byteLength-o<8||frames++>=4096)throw Error(); const type=view.getUint8(o),n=view.getUint32(o+4),end=o+8+n; if(n>1048576||end>v.byteLength||(type===2&&!n))throw Error(); o=end; } return v; }
-function split(v){ check(v);const view=new DataView(v),out=[];let o=0; while(o<v.byteLength){ const end=o+8+view.getUint32(o+4); out.push(o===0&&end===v.byteLength?v:v.slice(o,end));o=end; } return out; }
-function sid(v){const b=new Uint8Array(v);return (b[1]<<16)|(b[2]<<8)|b[3];}
-function hold(lane,v){ let buffered=0;for(const {ws} of lanes.values())buffered+=ws?.bufferedAmount??0; const own=lane.ws?.bufferedAmount??0; if(qBytes+buffered>qMax-v.byteLength||qItems>=iMax ||lane.bytes+own>laneMax-v.byteLength||lane.items>=laneItems)return false; qBytes+=v.byteLength;qItems++;lane.bytes+=v.byteLength;lane.items++;return true; }
-function free(lane,v){qBytes-=v.byteLength;qItems--;lane.bytes-=v.byteLength;lane.items--;}
-function fail(){ if(closed)return;state('failed');port?.postMessage({t:'close'});close(true); }
-function drop(){ if(delSent||!token)return;delSent=true; fetch(origin+'/api/v1/session',opts('DELETE',token,null,true)).catch(()=>{}); }
-function pump(lane){ const ws=lane.ws; if(closed||lane.done||!ws||ws.readyState!==WebSocket.OPEN||!lane.pending.length)return; if(ws.bufferedAmount>=msgMax){lane.timer ||= setTimeout(()=>{lane.timer=0;pump(lane);},10);return;} try{ const v=lane.pending.shift();ws.send(v);free(lane,v); port.postMessage({t:'traffic',up:v.byteLength,down:0}); if(lane.pending.length)queueMicrotask(()=>pump(lane)); }catch{fail();} }
-function push(v){ try{for(const frame of split(v))pushLane(frame);} catch{fail();} }
-function end(lane,notify){ if(lane.done)return;lane.done=true;if(lane.timer)clearTimeout(lane.timer); qBytes-=lane.bytes;qItems-=lane.items;lane.bytes=lane.items=0;lane.pending.length=0;lanes.delete(lane.id); try{lane.ws?.close();}catch{} if(notify&&port&&!closed){const frame=new ArrayBuffer(8),b=new Uint8Array(frame);b[0]=3;b[1]=lane.id>>>16;b[2]=lane.id>>>8;b[3]=lane.id;port.postMessage(frame,[frame]);} }
-async function open(lane){ if(lane.opening||lane.done)return;lane.opening=true;try{await ensureToken();if(closed||lane.done)return; const target=origin.replace(/^https:/,'wss:')+'/api/v1/ws'; const ws=lane.ws=new WebSocket(target,'tproxy-lane-v1.'+token+'.'+lane.id);ws.binaryType='arraybuffer'; ws.onopen=()=>{if(closed||lane.done){ws.close();return;}lane.opened=true;state('connected');pump(lane);}; ws.onmessage=e=>{ if(closed||lane.done)return; try{ const frames=split(e.data); if(frames.some(frame=>sid(frame)!==lane.id))throw Error(); const ended=frames.some(frame=>new Uint8Array(frame)[0]===3); if(ended)lane.rClosed=true; port.postMessage({t:'traffic',up:0,down:e.data.byteLength});port.postMessage(e.data,[e.data]);state('connected'); if(ended)end(lane,false); }catch{fail();} }; ws.onerror=()=>{}; ws.onclose=()=>{if(closed||lane.done)return;if(!lane.opened){fail();return;}end(lane,!lane.lClosed&&!lane.rClosed);}; }catch{if(!closed&&!lane.done)fail();} }
-function rejectLane(id){const frame=new ArrayBuffer(8),b=new Uint8Array(frame);b[0]=3;b[1]=id>>>16;b[2]=id>>>8;b[3]=id;port.postMessage(frame,[frame]);}
-function pushLane(v){ const id=sid(v),type=new Uint8Array(v)[0];let lane=lanes.get(id); if(!id)throw Error(); if(!lane&&(type===2||type===3||type===4))return; if(!lane){ if(type!==1||used.has(id)||used.size>=4096)throw Error(); if(lanes.size>=__MAX_LANES__){used.add(id);rejectLane(id);return;} used.add(id);lane={id,ws:null,pending:[],bytes:0,items:0,timer:0,opened:false,done:false,lClosed:false,rClosed:false};lanes.set(id,lane); } if(lane.lClosed)return; if(type===3&&!lane.opened){end(lane,false);return;} if(!hold(lane,v))throw Error(); lane.pending.push(v);if(type===3)lane.lClosed=true; if(token){if(!lane.ws)open(lane);else pump(lane);} }
-async function create(first){ try{ state('connecting'); const res=await fetch(origin+'/api/v1/session',opts('POST',boot,first)); if(res.status!==200||res.headers.get('X-Carrier-Mode')!=='websocket-lanes')throw Error(); token=res.headers.get('X-Session-Token')??''; if(!token)throw Error(); const welcome=await res.arrayBuffer();check(welcome); if(closed){drop();return;} port.postMessage(welcome,[welcome]);state('connected');scheduleRefresh(); for(const lane of lanes.values())if(!lane.ws)open(lane); }catch{fail();} }
-function tokenExpiry(){try{const raw=atob(token.replace(/-/g,'+').replace(/_/g,'/')+'=');return new DataView(Uint8Array.from(raw,c=>c.charCodeAt(0)).buffer).getUint32(0)*1000;}catch{return 0;}}
-async function ensureToken(force=false){if(closed||!token)throw Error();if(!force&&tokenExpiry()-Date.now()>300000)return;if(refreshJob)return refreshJob;refreshJob=(async()=>{const res=await fetch(origin+'/api/v1/session',opts('PUT',token));if(res.status!==200)throw Error();const next=res.headers.get('X-Session-Token');if(!next)throw Error();if(!closed)token=next;})().finally(()=>{refreshJob=null;});return refreshJob;}
-function scheduleRefresh(delay=300000){clearTimeout(refreshTimer);if(closed)return;refreshTimer=setTimeout(async()=>{try{await ensureToken(true);scheduleRefresh();}catch{if(!closed){if(tokenExpiry()<=Date.now())fail();else scheduleRefresh(15000);}}},delay);}
-function close(notify){ if(closed)return;closed=true;clearTimeout(refreshTimer); for(const lane of [...lanes.values()])end(lane,false);used.clear(); if(notify)drop(); port?.close(); }
-function start(next){ init=true;port=next; port.onmessage=msg=>{ const data=msg.data; if(data instanceof ArrayBuffer){ if(!started){ try{check(data);}catch{fail();return;} started=true;create(data); }else push(data); }else if(data&&data.t==='close')close(true); }; port.start();state('connecting'); }
-addEventListener('message',e=>{ if(init||e.source!==parent||e.data===null||typeof e.data!=='object')return; const keys=Object.keys(e.data).sort(); if(keys.length!==2||keys[0]!=='t'||keys[1]!=='v'||e.data.t!=='tproxy-init'||e.data.v!==1||e.ports.length!==1)return; let src;try{src=new URL(e.origin);}catch{return;} if(src.protocol!=='http:'||src.hostname!=='127.0.0.1'||!src.port||src.origin!==e.origin)return; start(e.ports[0]); }); const android=globalThis.TelegramWebProxy;
-if(!init&&aNonce&&android&&typeof android.postMessage==='function'){ const aPort={onmessage:null,start(){},close(){android.onmessage=null;},postMessage(v){ if(v instanceof ArrayBuffer){for(const frame of split(v))android.postMessage(frame);} else android.postMessage(JSON.stringify(v)); }}; android.onmessage=e=>{ let data=e.data;if(typeof data==='string'){try{data=JSON.parse(data);}catch{return;}} aPort.onmessage?.({data}); }; start(aPort);android.postMessage(JSON.stringify({t:'tproxy-android-init',v:1,nonce:aNonce})); } addEventListener('pagehide',()=>close(true),{once:true}); })();
-</script>`
+const opts=(method,token,body,headers,signal,keepalive)=>({method,body,signal,keepalive:!!keepalive,mode:'same-origin',credentials:'omit',cache:'no-store',redirect:'error',referrerPolicy:'no-referrer',headers:Object.assign(token?{Authorization:'Bearer '+token}:{},body?{'Content-Type':'application/octet-stream'}:{},headers||{})});
+function check(v){if(!(v instanceof ArrayBuffer)||!v.byteLength||v.byteLength>msgMax)throw Error();const view=new DataView(v);let o=0,n=0;while(o<v.byteLength){if(v.byteLength-o<8||n++>=4096)throw Error();const type=view.getUint8(o),size=view.getUint32(o+4),end=o+8+size;if(size>1048576||end>v.byteLength||(type===2&&!size))throw Error();o=end;}return v;}
+function split(v){check(v);const view=new DataView(v),out=[];let o=0;while(o<v.byteLength){const size=view.getUint32(o+4),end=o+8+size;out.push({type:view.getUint8(o),id:(view.getUint8(o+1)<<16)|(view.getUint8(o+2)<<8)|view.getUint8(o+3),data:o===0&&end===v.byteLength?v:v.slice(o,end)});o=end;}return out;}
+function reserve(v,lane){if(!v.byteLength||qBytes>qMax-v.byteLength||qItems>=iMax||lane&&(lane.bytes>laneMax-v.byteLength||lane.items>=laneItems))return false;qBytes+=v.byteLength;qItems++;if(lane){lane.bytes+=v.byteLength;lane.items++;}return true;}
+function release(size,count,lane){qBytes-=size;qItems-=count;if(lane){lane.bytes-=size;lane.items-=count;}}
+function join(values,lane){let total=0,count=0;while(count<values.length&&count<4096){const next=values[count];if(count&&total+next.byteLength>batchLimit)break;total+=next.byteLength;count++;}const body=new Uint8Array(total);let o=0;for(const value of values.splice(0,count)){body.set(new Uint8Array(value),o);o+=value.byteLength;}return{body:body.buffer,total,count};}
+function retryAfter(res){const value=res.headers.get('Retry-After');if(!value)return 0;const seconds=Number(value);if(Number.isFinite(seconds)&&seconds>=0)return Math.min(seconds*1000,30000);const when=Date.parse(value);return Number.isFinite(when)?Math.max(0,Math.min(when-Date.now(),30000)):0;}
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function request(path,makeOpts){let delay=250,attempt=0;const deadline=Date.now()+90000;for(;;){const options=makeOpts(),controller=new AbortController(),external=options.signal,abort=()=>controller.abort();if(external)external.addEventListener('abort',abort,{once:true});options.signal=controller.signal;const timer=setTimeout(abort,90000);let wait=0,unavailable=false;try{const res=await fetch(relayBase+path,options);if(res.status!==503)return res;unavailable=true;wait=retryAfter(res);await res.arrayBuffer();}catch(error){if(closed||(external&&external.aborted))throw error;if(++attempt===9)throw Error('carrier retry limit');}finally{clearTimeout(timer);if(external)external.removeEventListener('abort',abort);}if(unavailable&&Date.now()>=deadline)throw Error('carrier retry limit');state('reconnecting');await pause(wait||delay+Math.floor(Math.random()*Math.max(1,delay/4)));if(!unavailable)delay=Math.min(delay*2,5000);}}
+function fail(){if(closed)return;state('failed');port?.postMessage({t:'close'});close(true);}
+function drop(){if(delSent||!sessionToken)return;delSent=true;fetch(relayBase+'api/v1/session',opts('DELETE',sessionToken,null,null,null,true)).catch(()=>{});}
+function ensureLane(id){let lane=lanes.get(id);if(!lane){lane={id,sequence:1,cursor:'0',pending:[],bytes:0,items:0,running:false,polling:false,controller:null,finished:false};lanes.set(id,lane);}return lane;}
+function rememberClosed(id){if(!id||closedLanes.has(id))return;if(closedOrder.length===closedLaneLimit)closedLanes.delete(closedOrder.shift());closedLanes.add(id);closedOrder.push(id);}
+function finishLane(lane,notify){if(lane.finished||lanes.get(lane.id)!==lane)return;lane.finished=true;lane.controller?.abort();release(lane.bytes,lane.items,lane);lane.bytes=lane.items=0;lane.pending.length=0;lanes.delete(lane.id);rememberClosed(lane.id);if(notify&&port&&!closed){const frame=new ArrayBuffer(8),b=new Uint8Array(frame);b[0]=3;b[1]=lane.id>>>16;b[2]=lane.id>>>8;b[3]=lane.id;port.postMessage(frame,[frame]);}}
+function queueLane(value){let lane=lanes.get(value.id);if(!lane&&(value.type===2||value.type===3||value.type===4))return;if(!lane&&value.id===0&&value.type===6)lane=ensureLane(0);if(!lane&&closedLanes.has(value.id))throw Error();if(!lane&&(value.type!==1||value.id===0))throw Error();lane=lane||ensureLane(value.id);if(lane.finished||value.id===0&&value.type!==6)throw Error();if(!reserve(value.data,lane)){fail();return;}lane.pending.push(value.data);runLaneUp(lane);}
+async function runLaneUp(lane){if(lane.running||lane.finished)return;lane.running=true;try{while(!closed&&sessionToken&&lane.pending.length){const batch=join(lane.pending,lane),sequence=String(lane.sequence),id=String(lane.id);const res=await request('api/v1/up',()=>opts('POST',sessionToken,batch.body,{'X-Up-Seq':sequence,'X-Lane-ID':id}));if(res.status!==204||res.headers.get('X-Up-Ack')!==sequence)throw Error();if(lanes.get(lane.id)===lane){release(batch.total,batch.count,lane);port.postMessage({t:'traffic',up:batch.total,down:0});lane.sequence++;if(!lane.polling)pollLane(lane);}}}catch(error){if(!closed)fail();}finally{lane.running=false;}}
+async function pollLane(lane){if(lane.polling||lane.finished)return;lane.polling=true;try{while(!closed&&sessionToken&&lanes.get(lane.id)===lane){const controller=new AbortController(),id=String(lane.id);lane.controller=controller;const res=await request('api/v1/down',()=>opts('POST',sessionToken,null,{'X-Down-Cursor':lane.cursor,'X-Lane-ID':id},controller.signal));if(res.status===204){if(res.headers.get('X-Lane-Closed')==='1'){finishLane(lane,false);return;}state('connected');continue;}if(res.status!==200)throw Error();const next=res.headers.get('X-Down-Cursor')||'',data=await res.arrayBuffer();if(!next||!data.byteLength)throw Error();const values=split(data);if(values.some(value=>value.id!==lane.id))throw Error();if(closed)return;port.postMessage({t:'traffic',up:0,down:data.byteLength});port.postMessage(data,[data]);lane.cursor=next;state('connected');}}catch(error){if(!closed)fail();}finally{lane.polling=false;lane.controller=null;}}
+async function create(first){try{state('connecting');const res=await request('api/v1/session',()=>opts('POST',boot,first));if(res.status!==200||res.headers.get('X-Carrier-Mode')!=='https-lanes')throw Error();sessionToken=res.headers.get('X-Session-Token')||'';if(!sessionToken)throw Error();const welcome=await res.arrayBuffer();check(welcome);if(closed){drop();return;}port.postMessage(welcome,[welcome]);ensureLane(0);for(const data of pending.splice(0)){release(data.byteLength,1,null);queueCarrier(data);}for(const lane of lanes.values()){runLaneUp(lane);pollLane(lane);}state('connected');scheduleRefresh();}catch(error){fail();}}
+function queueCarrier(data){try{for(const value of split(data))queueLane(value);}catch(error){fail();}}
+function tokenExpiry(){try{const raw=atob(sessionToken.replace(/-/g,'+').replace(/_/g,'/')+'=');return new DataView(Uint8Array.from(raw,c=>c.charCodeAt(0)).buffer).getUint32(0)*1000;}catch{return 0;}}
+async function ensureToken(force=false){if(closed||!sessionToken)throw Error();if(!force&&tokenExpiry()-Date.now()>300000)return;if(refreshJob)return refreshJob;refreshJob=(async()=>{const current=sessionToken,res=await request('api/v1/session',()=>opts('PUT',current));if(res.status!==200)throw Error();const next=res.headers.get('X-Session-Token');if(!next||next===current)throw Error();if(!closed)sessionToken=next;})().finally(()=>{refreshJob=null;});return refreshJob;}
+function scheduleRefresh(delay=300000){clearTimeout(refreshTimer);if(closed)return;refreshTimer=setTimeout(async()=>{try{await ensureToken(true);scheduleRefresh();}catch{if(!closed)scheduleRefresh(15000);}},delay);}
+function close(notify){if(closed)return;closed=true;clearTimeout(refreshTimer);for(const lane of [...lanes.values()])finishLane(lane,false);closedLanes.clear();closedOrder.length=0;if(notify)drop();port?.close();}
+function start(next){init=true;port=next;port.onmessage=msg=>{const data=msg.data;if(data instanceof ArrayBuffer){if(!createStarted){try{check(data);}catch{fail();return;}createStarted=true;create(data);}else if(!sessionToken){if(!reserve(data,null)){fail();return;}pending.push(data);}else queueCarrier(data);}else if(data&&data.t==='close')close(true);};port.start();state('connecting');}
+addEventListener('message',e=>{if(init||e.source!==parent||e.data===null||typeof e.data!=='object')return;const keys=Object.keys(e.data).sort();if(keys.length!==2||keys[0]!=='t'||keys[1]!=='v'||e.data.t!=='tproxy-init'||e.data.v!==1||e.ports.length!==1)return;let src;try{src=new URL(e.origin);}catch{return;}if(src.protocol!=='http:'||src.hostname!=='127.0.0.1'||!src.port||src.origin!==e.origin)return;start(e.ports[0]);});
+const android=globalThis.TelegramWebProxy;
+if(!init&&aNonce&&android&&typeof android.postMessage==='function'){const aPort={onmessage:null,start(){},close(){android.onmessage=null;},postMessage(value){if(value instanceof ArrayBuffer){let values;try{values=split(value);}catch{fail();return;}for(const frame of values)android.postMessage(frame.data);}else android.postMessage(JSON.stringify(value));}};android.onmessage=e=>{let data=e.data;if(typeof data==='string'){try{data=JSON.parse(data);}catch{return;}}aPort.onmessage?.({data});};start(aPort);android.postMessage(JSON.stringify({t:'tproxy-android-init',v:1,nonce:aNonce}));}
+addEventListener('pagehide',()=>close(true),{once:true});})();
+</script></body></html>`
     .replaceAll("__NONCE__", nonce)
-    .replace("__MAX_LANES__", String(CFG.maxLanes))
-    .replace("__ORIGIN__", JSON.stringify(`https://${host}`))
-    .replace("__BOOTSTRAP__", JSON.stringify(String(boot)));
+    .replace("__RELAY_BASE__", JSON.stringify(`https://${host}${baseOf(basePath)}`))
+    .replace("__BOOTSTRAP__", JSON.stringify(String(boot)))
+    .replace("__BATCH_LIMIT__", String(CFG.carrierBytes));
   const csp = [
     "default-src 'none'",
     "base-uri 'none'",
     "child-src 'none'",
-    `connect-src 'self' wss://${host}`,
+    "connect-src 'self'",
     "font-src 'none'",
     "form-action 'none'",
     "frame-ancestors http://127.0.0.1:*",
@@ -1138,9 +1375,9 @@ if(!init&&aNonce&&android&&typeof android.postMessage==='function'){ const aPort
   return { body, csp };
 }
 
-// Stateful coordination lives in exactly one object per hostname/SECRET pair.
-// Normal WebSockets are intentional: live KWS sockets and CTR state cannot
-// survive hibernation. Durable storage preserves stream IDs and revocation.
+// Stateful coordination lives in exactly one object per hostname/base/SECRET.
+// Live KWS sockets and CTR state cannot survive hibernation; durable storage
+// preserves session tokens, stream IDs and revocation.
 export class ProxyCoordinator {
   constructor(state, env) {
     this.state = state;
@@ -1166,11 +1403,9 @@ export class ProxyCoordinator {
     });
   }
   async fetch(req) {
-    // Never hold the shared mutation lock while receiving a client body.
-    if (
-      req.method === "POST" &&
-      new URL(req.url).pathname === "/api/v1/session"
-    ) {
+    const url = new URL(req.url);
+    if (url.search || req.headers.get("Cookie")) return reply();
+    if (req.method === "POST" && url.pathname === "/api/v1/session") {
       const cfg = mkCfg(this.env),
         token = bearer(req.headers.get("Authorization"));
       if (!binary(req) || !(await verify(token, cfg.boot, "bootstrap")))
@@ -1182,7 +1417,31 @@ export class ProxyCoordinator {
       } catch {
         return reply();
       }
+    } else if (req.method === "POST" && url.pathname === "/api/v1/up") {
+      const cfg = mkCfg(this.env),
+        token = bearer(req.headers.get("Authorization")),
+        sequence = canonicalUint(req.headers.get("X-Up-Seq")),
+        sid = laneId(req.headers.get("X-Lane-ID"));
+      if (
+        !binary(req) ||
+        sid === null ||
+        sequence === null ||
+        sequence === 0n ||
+        !(await verify(token, cfg.boot, "session"))
+      )
+        return reply();
+      try {
+        const body = await readBounded(req, CFG.carrierBytes, false);
+        req = new Request(req, { body });
+      } catch {
+        return reply();
+      }
     }
+    if (req.method === "POST" && url.pathname === "/api/v1/down") {
+      await this.serial;
+      return this.handleDown(req);
+    }
+    await this.ready;
     const result = this.serial.then(() => this.handle(req));
     this.serial = result.catch(() => {});
     return result;
@@ -1194,9 +1453,10 @@ export class ProxyCoordinator {
     const rows = dirty
       .map((id) => this.records.get(id))
       .filter(Boolean)
-      .map(({ id, token, expires, keepUntil, used, deleted }) => ({
+      .map(({ id, token, previous, expires, keepUntil, used, deleted }) => ({
         id,
         token,
+        previous,
         expires,
         keepUntil,
         used: [...used],
@@ -1222,6 +1482,11 @@ export class ProxyCoordinator {
       await this.state.storage.deleteAlarm();
     }
   }
+  queuePersist() {
+    const result = this.serial.then(() => this.persist());
+    this.serial = result.catch(() => {});
+    return result;
+  }
   revoke(record) {
     record.deleted = true;
     record.used.clear();
@@ -1235,6 +1500,9 @@ export class ProxyCoordinator {
     for (const [id, record] of this.records) {
       if (!record.deleted && record.expires <= now) this.revoke(record);
       if (record.deleted && record.expires <= now) {
+        for (const [sid, lane] of record.handles) {
+          if (sid !== 0 && lane.closed) lane.close();
+        }
         this.records.delete(id);
         this.dirty.delete(id);
         this.removed.add(id);
@@ -1250,6 +1518,88 @@ export class ProxyCoordinator {
     });
     this.serial = result.catch(() => {});
     return result;
+  }
+  makeCarrier(record, sid, cfg) {
+    const carrier = mkCarrier({
+      sid,
+      secret: cfg.key,
+      lease: record,
+      budget: this.budget,
+      onActivity: () => {
+        if (!record.deleted) {
+          record.expires = Date.now() + CFG.idleMs;
+          this.dirty.add(record.id);
+        }
+      },
+      onProtocol: () => {
+        this.revoke(record);
+        this.queuePersist();
+      },
+    });
+    record.handles.set(sid, carrier);
+    return carrier;
+  }
+  ensureControl(record, cfg) {
+    return record.handles.get(0) || this.makeCarrier(record, 0, cfg);
+  }
+  rememberLane(record, sid) {
+    if (record.used.has(sid)) return false;
+    if (record.used.size >= CFG.maxUsed) return false;
+    record.used.add(sid);
+    this.dirty.add(record.id);
+    return true;
+  }
+  async handleDown(req) {
+    await this.ready;
+    const cfg = mkCfg(this.env),
+      url = new URL(req.url),
+      token = bearer(req.headers.get("Authorization")),
+      candidate = this.records.get(token ? tokenId(token) : null),
+      sid = laneId(req.headers.get("X-Lane-ID")),
+      cursor = canonicalUint(req.headers.get("X-Down-Cursor"));
+    this.reap();
+    if (
+      url.pathname !== "/api/v1/down" ||
+      req.method !== "POST" ||
+      req.headers.get("Content-Type") ||
+      sid === null ||
+      cursor === null ||
+      !(await verify(token, cfg.boot, "session", false)) ||
+      !(token === candidate?.token || token === candidate?.previous)
+    )
+      return reply();
+    const record = candidate;
+    if (
+      !record ||
+      record.deleted ||
+      (record.token !== token && record.previous !== token)
+    ) return reply();
+    if (!(await emptyBody(req))) return reply();
+    const carrier =
+      record.handles.get(sid) || (sid === 0 ? this.ensureControl(record, cfg) : null);
+    if (!carrier) return reply();
+    let result;
+    try {
+      result = await carrier.down(cursor, req.signal);
+    } catch (error) {
+      if (error?.protocol) {
+        this.revoke(record);
+        await this.queuePersist();
+        return reply();
+      }
+      return reply(null, 204);
+    }
+    record.expires = Date.now() + CFG.idleMs;
+    this.dirty.add(record.id);
+    return new Response(result.body, {
+      status: result.body ? 200 : 204,
+      headers: {
+        "Cache-Control": "no-store",
+        "X-Down-Cursor": result.cursor,
+        ...(result.closed ? { "X-Lane-Closed": "1" } : {}),
+        ...(result.body ? { "Content-Type": "application/octet-stream" } : {}),
+      },
+    });
   }
   async handle(req) {
     await this.ready;
@@ -1287,8 +1637,9 @@ export class ProxyCoordinator {
               cfg.boot,
               "session",
               expires,
-              un64(token).slice(4, 16),
+              un64(token).slice(4, 13),
             ),
+            previous: null,
             expires: Date.now() + CFG.idleMs,
             keepUntil: Math.ceil(expires / 1000) * 1000,
             used: new Set(),
@@ -1298,15 +1649,20 @@ export class ProxyCoordinator {
           this.records.set(id, record);
           this.dirty.add(id);
         }
+        this.ensureControl(record, cfg);
         await this.persist();
         return welcome(record.token);
       }
       if (method !== "PUT" && method !== "DELETE") return reply();
       // Expired signatures are permitted only for stateful renewal/revocation;
       // the matching live record must still exist and be within its idle lease.
-      if (!(await verify(token, cfg.boot, "session", true))) return reply();
-      const record = this.records.get(tokenId(token));
-      if (!record) return reply();
+      const id = tokenId(token),
+        record = this.records.get(id);
+      if (
+        !record ||
+        !(token === record.token || token === record.previous) ||
+        !(await verify(token, cfg.boot, "session", true))
+      ) return reply();
       if (method === "DELETE") {
         if (!record.deleted) this.revoke(record);
         await this.persist();
@@ -1314,12 +1670,15 @@ export class ProxyCoordinator {
       }
       if (record.deleted) return reply(null, 409);
       const expires = Date.now() + CFG.tokenMs;
-      record.token = await mkToken(
+      const next = await mkToken(
         cfg.boot,
         "session",
         expires,
-        un64(token).slice(4, 16),
+        un64(record.token).slice(4, 13),
       );
+      record.previous = record.token;
+      record.token = next;
+      record.id = id;
       record.keepUntil = Math.max(
         record.keepUntil,
         Math.ceil(expires / 1000) * 1000,
@@ -1329,60 +1688,81 @@ export class ProxyCoordinator {
       await this.persist();
       return welcome(record.token);
     }
+    if (url.pathname !== "/api/v1/up" || method !== "POST" || !binary(req))
+      return reply();
+    const token = bearer(req.headers.get("Authorization")),
+      candidate = this.records.get(token ? tokenId(token) : null),
+      sequence = canonicalUint(req.headers.get("X-Up-Seq")),
+      sid = laneId(req.headers.get("X-Lane-ID"));
     if (
-      url.pathname !== "/api/v1/ws" ||
-      method !== "GET" ||
-      req.headers.get("Upgrade")?.toLowerCase() !== "websocket"
+      sid === null ||
+      sequence === null ||
+      sequence === 0n ||
+      !(await verify(token, cfg.boot, "session", false)) ||
+      !(token === candidate?.token || token === candidate?.previous)
     )
       return reply();
-    const lane = await laneAuth(req, cfg.boot);
-    if (!lane) return reply();
-    const { token, sid, proto } = lane,
-      record = this.records.get(tokenId(token));
-    // A valid signature never creates new state on the lane or DELETE paths.
-    if (!record) return reply();
+    const record = candidate;
     if (
+      !record ||
       record.deleted ||
-      record.used.has(sid) ||
-      record.handles.size >= CFG.maxLanes ||
-      record.used.size >= CFG.maxUsed
-    )
-      return reply(null, 409);
-    record.used.add(sid);
-    this.dirty.add(record.id);
-    record.expires = Date.now() + CFG.idleMs;
-    await this.persist();
-    const { 0: client, 1: server } = new WebSocketPair();
-    const sess = mkSession({
-      secret: cfg.key,
-      sid,
-      lease: record,
-      budget: this.budget,
-      onActivity: () => {
-        if (!record.deleted) {
-          record.expires = Date.now() + CFG.idleMs;
-          this.dirty.add(record.id);
-        }
-      },
-      onClose: () => {
-        record.handles.delete(sid);
-      },
-    });
-    record.handles.set(sid, sess);
+      (record.token !== token && record.previous !== token)
+    ) return reply();
+    let body, values;
     try {
-      sess.attach(server);
+      body = await readBounded(req, CFG.carrierBytes, false);
     } catch {
-      sess.close();
-      return reply(null, 409);
+      return reply();
     }
-    return new Response(null, {
-      status: 101,
-      webSocket: client,
-      headers: { "Sec-WebSocket-Protocol": proto },
-    });
+    try {
+      values = parseLaneBody(body, sid);
+    } catch {
+      this.revoke(record);
+      await this.persist();
+      return reply();
+    }
+    let carrier = record.handles.get(sid);
+    if (!carrier) {
+      if (sid === 0) carrier = this.ensureControl(record, cfg);
+      else if (record.used.has(sid) &&
+        values.every((frame) => frame.type === 3))
+        return upAck(sequence);
+      else {
+        if (values[0].type !== 1) {
+          this.revoke(record);
+          await this.persist();
+          return reply();
+        }
+        const reused = record.used.has(sid),
+          live = [...record.handles.values()].filter(
+            (lane) => lane.sid !== 0 && !lane.closed,
+          ).length;
+        if (!reused && !this.rememberLane(record, sid)) {
+          this.revoke(record);
+          await this.persist();
+          return reply();
+        }
+        carrier = this.makeCarrier(record, sid, cfg);
+        if (reused || live >= CFG.maxLanes) carrier.reject();
+        await this.persist();
+      }
+    }
+    try {
+      await carrier.up(body, values, sequence);
+    } catch (error) {
+      if (error?.protocol) {
+        this.revoke(record);
+        await this.persist();
+        return reply();
+      }
+      throw error;
+    }
+    record.expires = Date.now() + CFG.idleMs;
+    this.dirty.add(record.id);
+    return upAck(sequence);
   }
 }
-const tokenId = (token) => b64(un64(token).slice(4, 16));
+const tokenId = (token) => b64(un64(token).slice(4, 13));
 const welcome = (token) =>
   new Response(enc(0x11, 0), {
     status: 200,
@@ -1390,10 +1770,16 @@ const welcome = (token) =>
       "Content-Type": "application/octet-stream",
       "Cache-Control": "no-store",
       "X-Session-Token": token,
-      "X-Carrier-Mode": "websocket-lanes",
+      "X-Down-Cursor": "0",
+      "X-Carrier-Mode": "https-lanes",
     },
   });
-async function readBounded(req, size) {
+const upAck = (sequence) =>
+  new Response(null, {
+    status: 204,
+    headers: { "Cache-Control": "no-store", "X-Up-Ack": String(sequence) },
+  });
+async function readBounded(req, size, exact = true) {
   if (!req.body) throw Error();
   const reader = req.body.getReader(),
     out = new Uint8Array(size);
@@ -1407,8 +1793,8 @@ async function readBounded(req, size) {
       out.set(value, n);
       n += value.byteLength;
     }
-    if (n !== size) throw Error();
-    return out;
+    if (!n || (exact && n !== size)) throw Error();
+    return exact ? out : out.slice(0, n);
   })();
   const deadline = new Promise((_, reject) => {
     timer = setTimeout(() => reject(Error("body timeout")), 5000);
@@ -1421,22 +1807,137 @@ async function readBounded(req, size) {
     reader.releaseLock();
   }
 }
-async function laneAuth(req, boot) {
-  const offers = protos(req),
-    proto = offers.length === 1 ? offers[0] : null;
-  const parts = proto?.split(".") || [],
-    [kind, token = "", id] = parts,
-    sid = Number(id);
-  if (
-    parts.length !== 3 ||
-    kind !== "tproxy-lane-v1" ||
-    !/^[1-9][0-9]{0,7}$/.test(id) ||
-    sid > 0xffffff ||
-    !(await verify(token, boot, "session"))
-  )
-    return null;
-  return { proto, token, sid };
+async function emptyBody(req) {
+  const length = Number(req.headers.get("Content-Length") || 0);
+  if (length > 0) return false;
+  if (!req.body) return true;
+  const reader = req.body.getReader();
+  try {
+    const { value, done } = await reader.read();
+    return done || !value?.byteLength;
+  } finally {
+    reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
+const canonicalUint = (value) => {
+  if (typeof value !== "string" || !/^(?:0|[1-9][0-9]*)$/.test(value)) return null;
+  if (value.length > 20) return null;
+  const number = BigInt(value);
+  return number > 0xffffffffffffffffn ? null : number;
+};
+const laneId = (value) => {
+  const number = canonicalUint(value);
+  return number !== null && number <= 0xffffffn ? Number(number) : null;
+};
+const parseLaneBody = (body, sid) => {
+  const bytes = u8(body);
+  if (!bytes.byteLength || bytes.byteLength > CFG.carrierBytes) throw protocolError();
+  const values = frames(bytes);
+  if (!values.length) throw protocolError();
+  for (const frame of values) {
+    check(frame);
+    if (frame.sid !== sid || (sid === 0 ? frame.type !== 6 : frame.type === 6))
+      throw protocolError();
+  }
+  return values;
+};
+const SITE_PAGE = `<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ravva — личная страница</title>
+<meta name="description" content="Личная страница: заметки о работе, небольшие проекты и контакты.">
+<meta name="author" content="Ravva">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232f6f4f'/%3E%3Ctext x='16' y='22' font-family='Georgia,serif' font-size='17' fill='%23fff' text-anchor='middle'%3ER%3C/text%3E%3C/svg%3E">
+<style>
+:root{--ink:#1f2328;--muted:#5b6570;--line:#e3e6e8;--bg:#fbfbfa;--card:#fff;--accent:#2f6f4f}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;-webkit-font-smoothing:antialiased}
+.wrap{max-width:720px;margin:0 auto;padding:0 24px}
+header{border-bottom:1px solid var(--line);background:var(--card)}
+.bar{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:18px 0;flex-wrap:wrap}
+.brand{font-weight:650;letter-spacing:-.01em;font-size:17px;color:var(--ink);text-decoration:none}
+nav{display:flex;gap:20px;flex-wrap:wrap}
+nav a{color:var(--muted);text-decoration:none;font-size:15px}
+nav a:hover{color:var(--accent)}
+main{padding:44px 0 8px}
+h1{font-size:30px;line-height:1.25;letter-spacing:-.02em;margin:0 0 14px;font-weight:650}
+.lede{font-size:17px;color:var(--muted);margin:0 0 40px;max-width:60ch}
+section{margin:0 0 38px}
+h2{font-size:13px;text-transform:uppercase;letter-spacing:.09em;color:var(--muted);font-weight:650;margin:0 0 16px;padding-bottom:9px;border-bottom:1px solid var(--line)}
+p{margin:0 0 14px}
+ul{margin:0;padding-left:20px}
+li{margin:0 0 9px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px 20px;margin:0 0 12px}
+.card h3{margin:0 0 6px;font-size:16px;font-weight:620}
+.card p{margin:0;color:var(--muted);font-size:15px}
+.tag{display:inline-block;font-size:12px;color:var(--accent);background:#eef4f0;border-radius:20px;padding:2px 10px;margin:0 6px 6px 0}
+a{color:var(--accent)}
+footer{border-top:1px solid var(--line);margin-top:20px;padding:24px 0 40px;color:var(--muted);font-size:14px}
+@media(max-width:520px){h1{font-size:25px}main{padding:32px 0 4px}.bar{padding:15px 0}}
+</style>
+</head>
+<body>
+<header>
+<div class="wrap bar">
+<a class="brand" href="/">Ravva</a>
+<nav>
+<a href="#about">О себе</a>
+<a href="#projects">Проекты</a>
+<a href="#notes">Заметки</a>
+<a href="#contact">Контакты</a>
+</nav>
+</div>
+</header>
+<main class="wrap">
+<h1>Заметки, проекты и всё, что доведено до конца</h1>
+<p class="lede">Личная страница. Здесь я собираю то, чем занимаюсь: небольшие инструменты, рабочие записи и вещи, которые пригодилось довести до конца.</p>
+
+<section id="about">
+<h2>О себе</h2>
+<p>Занимаюсь преподаванием и понемногу — техническими проектами. Люблю, когда инструмент простой, понятный и не требует инструкции на двадцать страниц. Большая часть того, что здесь лежит, выросла из какой-нибудь бытовой задачи.</p>
+<p>Предпочитаю доводить начатое до рабочего состояния, а не бросать на половине. Поэтому проектов немного, зато каждый используется.</p>
+</section>
+
+<section id="projects">
+<h2>Проекты</h2>
+<div class="card">
+<h3>Отчёты и таблицы</h3>
+<p>Набор шаблонов для подготовки сводок и отчётов: единая разметка, аккуратные диаграммы, понятные подписи. Собрано под собственные задачи, но оказалось удобно и другим.</p>
+</div>
+<div class="card">
+<h3>Мелкие утилиты</h3>
+<p>Небольшие скрипты для повседневных задач — обработка файлов, проверки, автоматизация рутины. Ничего громоздкого, каждый решает одну конкретную задачу.</p>
+</div>
+<div class="card">
+<h3>Эта страница</h3>
+<p>Статичная, без сборщиков и внешних зависимостей. Один файл, открывается быстро, читается с телефона.</p>
+</div>
+</section>
+
+<section id="notes">
+<h2>Заметки</h2>
+<ul>
+<li>Хороший инструмент тот, которым можно пользоваться, не думая о том, как он устроен.</li>
+<li>Если задачу приходится объяснять дважды — стоит переписать формулировку, а не повторять громче.</li>
+<li>Простое решение, которое работает, лучше сложного, которое почти работает.</li>
+<li>Записывать вывод сразу, пока помнишь, откуда он взялся.</li>
+</ul>
+</section>
+
+<section id="contact">
+<h2>Контакты</h2>
+<p>Пишите на почту — отвечаю не сразу, но отвечаю.</p>
+<p><span class="tag">почта</span><a href="mailto:hello@ravva.su">hello@ravva.su</a></p>
+</section>
+</main>
+<footer>
+<div class="wrap">© Ravva. Страница обновляется по мере появления того, что стоит записать.</div>
+</footer>
+</body>
+</html>`;
 const route = async (req, env) => {
   const url = new URL(req.url),
     { pathname: path } = url,
@@ -1446,7 +1947,7 @@ const route = async (req, env) => {
     cfg = mkCfg(env);
     if (!env.SESSIONS) throw Error();
   } catch {
-    return ["/", "/health", "/api/v1/session", "/api/v1/ws"].includes(path)
+    return ["/", "/health"].includes(path) || path.startsWith("/api/v1/")
       ? reply(null, 500)
       : reply();
   }
@@ -1457,21 +1958,36 @@ const route = async (req, env) => {
         "Cache-Control": "no-store",
       },
     });
-  if (path === "/" && (method === "GET" || method === "HEAD")) {
-    let host;
-    if (method === "GET") {
+  if (path === "/robots.txt" && method === "GET")
+    return new Response("User-agent: *\nAllow: /\n", {
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "public, max-age=86400",
+      },
+    });
+  if (path === "/favicon.ico") return reply(null, 204);
+  if (
+    (path === "/" || path === cfg.base) &&
+    (method === "GET" || method === "HEAD")
+  ) {
+    let host = null;
+    if (method === "GET" && path === cfg.base) {
       try {
-        host = await bridge(url, cfg.secret);
+        host = await bridge(url, cfg.secret, cfg.basePath);
       } catch {}
     }
-    if (!host)
-      return new Response(
-        method === "HEAD"
-          ? null
-          : '<!doctype html><meta charset="utf-8"><title>Connection</title>',
-        { headers: { "Content-Type": "text/html; charset=utf-8" } },
-      );
-    const page = mkPage(host, await mkBoot(cfg.boot));
+    if (!host) {
+      if (cfg.basePath && path !== "/") return reply();
+      return new Response(method === "HEAD" ? null : SITE_PAGE, {
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "public, max-age=3600",
+          "X-Content-Type-Options": "nosniff",
+          "Referrer-Policy": "strict-origin-when-cross-origin",
+        },
+      });
+    }
+    const page = mkPage(host, await mkBoot(cfg.boot), cfg.basePath);
     return new Response(page.body, {
       headers: {
         "Content-Type": "text/html; charset=utf-8",
@@ -1479,29 +1995,46 @@ const route = async (req, env) => {
         "Cache-Control": "no-store",
         "Referrer-Policy": "no-referrer",
         "X-Content-Type-Options": "nosniff",
+        "X-DNS-Prefetch-Control": "off",
         "Permissions-Policy":
           "camera=(), microphone=(), geolocation=(), payment=(), usb=(), clipboard-read=(), clipboard-write=()",
       },
     });
   }
+  const apiBase = `${cfg.base}api/v1/`;
+  if (!path.startsWith(apiBase) || url.search || headers.get("Cookie"))
+    return reply();
+  const endpoint = path.slice(apiBase.length);
+  if (!["session", "up", "down"].includes(endpoint)) return reply();
   if (!originAllowed(req, url)) return reply();
-  if (path === "/api/v1/session") {
-    const token = bearer(headers.get("Authorization"));
+  const token = bearer(headers.get("Authorization"));
+  if (endpoint === "session") {
     if (method === "POST") {
       if (!binary(req) || !(await verify(token, cfg.boot, "bootstrap")))
         return reply();
     } else if (method === "PUT" || method === "DELETE") {
       if (!(await verify(token, cfg.boot, "session", true))) return reply();
     } else return reply();
-  } else if (path === "/api/v1/ws") {
+  } else {
     if (
-      method !== "GET" ||
-      headers.get("Upgrade")?.toLowerCase() !== "websocket" ||
-      !(await laneAuth(req, cfg.boot))
+      method !== "POST" ||
+      laneId(headers.get("X-Lane-ID")) === null ||
+      !(await verify(token, cfg.boot, "session"))
     )
       return reply();
-  } else return reply();
-  const key = await mkCap(cfg.secret, url.hostname);
-  const id = env.SESSIONS.idFromName(`personal-v1:${url.hostname}:${key}`);
-  return env.SESSIONS.get(id).fetch(req);
+    if (endpoint === "up") {
+      const sequence = canonicalUint(headers.get("X-Up-Seq"));
+      if (!binary(req) || sequence === null || sequence === 0n) return reply();
+    } else if (canonicalUint(headers.get("X-Down-Cursor")) === null)
+      return reply();
+  }
+  const target = new URL(req.url);
+  target.pathname = `/api/v1/${endpoint}`;
+  target.search = "";
+  const key = await mkCap(cfg.secret, url.hostname, cfg.basePath);
+  const scope = cfg.basePath
+    ? `personal-v2:${url.hostname}:${cfg.basePath}:${key}`
+    : `personal-v1:${url.hostname}:${key}`;
+  const id = env.SESSIONS.idFromName(scope);
+  return env.SESSIONS.get(id).fetch(new Request(target, req));
 };
